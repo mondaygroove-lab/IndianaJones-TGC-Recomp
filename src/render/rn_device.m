@@ -146,6 +146,7 @@ void I_vulkan_1_dll_vkEnumerateDeviceExtensionProperties(CPU *c) {
 // vkCreateInstance(createInfo, alloc, *instance): the token is rn_gpu (one GPU, one instance)
 void I_vulkan_1_dll_vkCreateInstance(CPU *c) {
     rn_gpu_init();
+    { extern void ind_pools(void); ind_pools(); }   // (rn_vk_indy.m)
     const VkInstanceCreateInfo *ci = PTR(A0);
     if (!rn_gpu.mtl) { RET(VK_ERROR_INITIALIZATION_FAILED); return; }
     const VkApplicationInfo *ai = ci->pApplicationInfo;

@@ -70,7 +70,11 @@ static void load(void) {
         char exe[1024]; uint32_t n = sizeof exe;
         if (_NSGetExecutablePath(exe, &n) != 0) exe[0] = 0;
         char *slash = strrchr(exe, '/'); if (slash) *slash = 0;
+#if TARGET_OS_IPHONE
+        const char *dirs[] = {"%s", "%s/shaders", "%s/shaders", "%s/shaders", "%s/shaders"};   // (an iOS app is one flat folder)
+#else
         const char *dirs[] = {"%s/shaders", "%s/../Resources", "%s/../Resources/shaders", "%s/../build/shaders", "build/shaders"};
+#endif
         const char *sdirs[] = {"%s/../Resources/shaders_msl", "%s/shaders/source", "%s/../build/shaders/source", "build/shaders/source"};
         char dir[1200] = "", p[1300];
         id<MTLDevice> gpu = rn_gpu.mtl ? RN_OBJ(id<MTLDevice>, rn_gpu.mtl) : MTLCreateSystemDefaultDevice();
@@ -213,7 +217,13 @@ void rn_shader_late(uint64_t hash, const void *spirv, size_t size, const char *n
     if (late_find(hash)) { pthread_mutex_unlock(&one); return; }
     uint64_t t0 = rn_now();
     char dir[1024], spv[1100], msl[1100], man[1100];
+#if TARGET_OS_IPHONE
+    // An iOS app can't run the converter: the shader is saved where the Files app shows it. `make shaders-late
+    // PLATFORM=ios` converts it on a Mac, and the .metal and .manifest copied back beside it are used from then on
+    snprintf(dir, sizeof dir, "%s/Documents", getenv("HOME") ? getenv("HOME") : "/tmp");
+#else
     snprintf(dir, sizeof dir, "%s/Library/Application Support/doom-the-dark-ages-recomp", getenv("HOME") ? getenv("HOME") : "/tmp");
+#endif
     mkdir(dir, 0755); strlcat(dir, "/shaders-late", sizeof dir); mkdir(dir, 0755);
     snprintf(spv, sizeof spv, "%s/%016llx.spv", dir, (unsigned long long)hash);
     snprintf(msl, sizeof msl, "%s/%016llx.metal", dir, (unsigned long long)hash);
@@ -221,6 +231,10 @@ void rn_shader_late(uint64_t hash, const void *spirv, size_t size, const char *n
     bool converted = false;
     if (access(man, R_OK) != 0 || access(msl, R_OK) != 0) {
         FILE *f = fopen(spv, "wb"); if (f) { fwrite(spirv, 1, size, f); fclose(f); }
+#if TARGET_OS_IPHONE
+        RN_LOG("shaders: %016llx (%s) is not in the library: saved to Documents/shaders-late\n", (unsigned long long)hash, name ? name : "");
+        pthread_mutex_unlock(&one); return;
+#else
         char exe[1024]; uint32_t n = sizeof exe; if (_NSGetExecutablePath(exe, &n) != 0) exe[0] = 0;
         char *slash = strrchr(exe, '/'); if (slash) *slash = 0;
         const char *tdirs[] = {"%s/../Resources/shadertools", "%s/../../../../tools", "%s/../tools"};
@@ -245,6 +259,7 @@ void rn_shader_late(uint64_t hash, const void *spirv, size_t size, const char *n
                    tool[0] ? "the converter failed" : "no shader tools with this build");
             pthread_mutex_unlock(&one); return;
         }
+#endif
     }
     Late *l = calloc(1, sizeof *l);
     l->info.hash = hash; l->info.push_index = -1;
@@ -326,7 +341,7 @@ bool rn_minmax_emulated(void) {
                 [enc setBuffer:o offset:0 atIndex:0];
                 [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusCompleted) got = *(float *)o.contents;
+                if (cb.status == MTLCommandBufferStatusCompleted) got = *(float *)rn_contents(o);
             } else [enc endEncoding];
         }
         emulate = got != 4.0f;
@@ -389,6 +404,128 @@ void *rn_shader_function_spec(uint64_t hash, const VkSpecializationInfo *spec) {
     return f ? (__bridge_retained void *)f : NULL;
 }
 void *rn_shader_function(uint64_t hash) { return rn_shader_function_spec(hash, NULL); }
+
+// ---------------- compiling pipelines ----------------
+// The phone's archive (tools/archive.py): the ray tracing kernel and the compute shaders, compiled for its GPU on the
+// Mac. nil on a Mac, on another GPU, or when the app carries none.
+#if TARGET_OS_IPHONE
+extern bool rn_ios_guard(void (^work)(void)), rn_ios_archive_ok(const char *name);
+#endif
+static _Atomic bool archive_bad;   // Metal crashed in it (rn_ios_guard)
+static id<MTLBinaryArchive> archive(void) {
+    static id<MTLBinaryArchive> a;
+#if TARGET_OS_IPHONE
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        NSURL *url = [NSBundle.mainBundle URLForResource:@"archive-g18p" withExtension:@"metallib"];
+        if (!url) { RN_LOG("archive: none in this app (GPU %s)\n", dev.architecture.name.UTF8String); return; }
+        MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
+        d.url = url;
+        NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:NULL];
+        NSString *name = [NSString stringWithFormat:@"archive-%llu-%.0f", at.fileSize, at.fileModificationDate.timeIntervalSince1970];
+        if (!rn_ios_archive_ok(name.UTF8String)) { RN_LOG("archive: left alone, it crashed Metal before: the phone compiles its shaders\n"); return; }
+        __block NSError *e = nil; __block id<MTLBinaryArchive> got = nil;
+        RN_LOG("archive: opening (%.1f MB)\n", at.fileSize / 1e6);
+        if (!rn_ios_guard(^{ NSError *w = nil; got = [dev newBinaryArchiveWithDescriptor:d error:&w]; e = w; })) {
+            RN_LOG("archive: Metal crashed opening it: the phone compiles its shaders\n"); return;
+        }
+        a = got;
+        RN_LOG("archive: %s for GPU %s%s%s\n", a ? "loaded" : "not usable", dev.architecture.name.UTF8String, a ? "" : ": ", a ? "" : e.localizedDescription.UTF8String);
+    });
+#endif
+    return a;
+}
+// the pipeline from the archive, or nil: nothing is compiled
+static _Atomic uint32_t archive_hits, archive_misses;
+static void *archive_take(id<MTLBinaryArchive> a, void *fn) {
+    if (!a || !fn || archive_bad) return NULL;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = (__bridge id<MTLFunction>)fn;
+    d.binaryArchives = @[a];
+    __block NSError *e = nil; __block id<MTLComputePipelineState> p = nil;
+    void (^take)(void) = ^{
+        NSError *w = nil;
+        p = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newComputePipelineStateWithDescriptor:d
+            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&w];
+        e = w;
+    };
+#if TARGET_OS_IPHONE
+    if (!rn_ios_guard(take)) {
+        if (!archive_bad) RN_LOG("archive: Metal crashed taking %s from it: the phone compiles the rest\n", d.computeFunction.name.UTF8String);
+        archive_bad = true; archive_misses++;
+        return NULL;
+    }
+#else
+    take();
+#endif
+    if (p) archive_hits++;
+    else if (archive_misses++ < 3) RN_LOG("archive: %s is not in it: %s\n", d.computeFunction.name.UTF8String, e.localizedDescription.UTF8String);
+    return p ? RN_RETAIN(p) : NULL;
+}
+void *rn_archive_compute(void *fn) { return archive_take(archive(), fn); }
+// What is compiling now, for the log (rn_ios.m): a compile that never comes back holds the game's loading screen
+static struct { char name[40]; uint64_t since; } compiling[64];
+static pthread_mutex_t compiling_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint32_t compiled_n, compile_failed_n;
+static int compile_begin(const char *name) {
+    int at = -1;
+    pthread_mutex_lock(&compiling_mu);
+    for (int i = 0; i < 64 && at < 0; i++) if (!compiling[i].since) at = i;
+    if (at >= 0) { strlcpy(compiling[at].name, name, sizeof compiling[at].name); compiling[at].since = rn_now(); }
+    pthread_mutex_unlock(&compiling_mu);
+    return at;
+}
+static void compile_end(int at, bool ok) {
+    pthread_mutex_lock(&compiling_mu);
+    if (at >= 0) compiling[at].since = 0;
+    pthread_mutex_unlock(&compiling_mu);
+    compiled_n++; if (!ok) compile_failed_n++;
+}
+void rn_compile_status(char *out, size_t size) {
+    uint32_t n = 0; uint64_t oldest = 0, now = rn_now(); char name[40] = "";
+    pthread_mutex_lock(&compiling_mu);
+    for (int i = 0; i < 64; i++) if (compiling[i].since) {
+        n++;
+        if (!oldest || compiling[i].since < oldest) { oldest = compiling[i].since; strlcpy(name, compiling[i].name, sizeof name); }
+    }
+    pthread_mutex_unlock(&compiling_mu);
+    snprintf(out, size, "%u compiled (%u failed, %u from the archive, %u not in it), %u compiling%s%s", compiled_n, compile_failed_n,
+             archive_hits, archive_misses, n, n ? ", the longest: " : "", name);
+    if (n) { size_t k = strlen(out); snprintf(out + k, size - k, " for %.0f s", now > oldest ? (now - oldest) / 1e9 : 0.0); }
+}
+// A pipeline compile, waited for. On the phone all of them go through one system service, and an answer can get lost
+// when that service is restarted: after COMPILE_WAIT seconds it is asked again, and a late answer is still taken.
+#define COMPILE_WAIT 30
+typedef void (^CompileDone)(id, NSError *);
+static id compile_wait(const char *name, NSError **err, id (^sync)(NSError **), void (^async)(CompileDone)) {
+    int at = compile_begin(name);
+    __block id made = nil; __block NSError *failed = nil;
+#if TARGET_OS_IPHONE
+    (void)sync;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSObject *lock = [NSObject new];
+    for (int try = 1; try <= 4; try++) {
+        async(^(id p, NSError *e) {
+            @synchronized (lock) { if (p && !made) made = p; else if (!p) failed = e; }
+            dispatch_semaphore_signal(sem);
+        });
+        if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, COMPILE_WAIT * NSEC_PER_SEC))) {
+            NSError *e; bool ok; @synchronized (lock) { ok = made != nil; e = failed; }
+            // (a dropped connection to the service is not the shader's fault: once more)
+            if (ok || ![e.localizedDescription containsString:@"XPC"] || try == 4) break;
+            RN_LOG("pipeline %s: %s: trying again\n", name, e.localizedDescription.UTF8String);
+            usleep(500000);
+        } else RN_LOG("pipeline %s: no answer from the compiler in %d s (try %d)\n", name, COMPILE_WAIT, try);
+    }
+    id got; @synchronized (lock) { got = made; if (err) *err = failed; }
+#else
+    (void)async; (void)failed;
+    made = sync(err); id got = made;
+#endif
+    compile_end(at, got != nil);
+    return got;
+}
 
 // ---------------- render pass cache entries: the target formats ----------------
 // patched site in 141c36990 (rdi = the context): ctx+0x38c colors, +0x390[] formats, +0x384 depth format
@@ -487,10 +624,61 @@ uint32_t rn_pipeline_structures(const RnPipeline *p) {
     return stages;
 }
 
+// ---------------- surfaces without ray queries ----------------
+// The app's norays.metallib (tools/norays.py) has every surface shader once more, its ray queries hitting nothing: the same
+// picture while RAYS is off, without what the queries cost each pixel. A surface's pipeline is made for what RAYS says at
+// that moment; the other one when it is first wanted, in the background, and it takes over once it is there.
+#if TARGET_OS_IPHONE
+extern _Atomic int ind_rays_on;
+typedef struct { RnPipeline *p; void *desc, *fn[2]; void *_Atomic state[2]; _Atomic bool failed; } Surface;   // [0] without ray queries, [1] with
+static Surface *_Atomic surfaces[2048]; static _Atomic uint32_t nsurfaces;
+_Atomic int ind_surfaces_ask;   // MEASURE: 1 make both kinds, 2 and use the ones with ray queries, 0 as RAYS says
+static id<MTLLibrary> norays(void) {
+    static id<MTLLibrary> l; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURL *u = [NSBundle.mainBundle URLForResource:@"norays" withExtension:@"metallib"]; NSError *e = nil;
+        if (u && !getenv("RT_RN_QUERIES")) l = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newLibraryWithURL:u error:&e];
+        RN_LOG("surfaces: %s%s\n", l ? "without ray queries while RAYS is off" : "with their ray queries: no other version", e ? [@": " stringByAppendingString:e.localizedDescription].UTF8String : "");
+    });
+    return l;
+}
+static id<MTLRenderPipelineState> surface_make(MTLRenderPipelineDescriptor *d, const char *name, NSError **err) {
+    id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+    return compile_wait(name, err, ^id(NSError **e) { return [dev newRenderPipelineStateWithDescriptor:d error:e]; },
+        ^(CompileDone done) { [dev newRenderPipelineStateWithDescriptor:d completionHandler:^(id<MTLRenderPipelineState> r, NSError *e) { done(r, e); }]; });
+}
+bool rn_surfaces_ready(int kind) {
+    for (uint32_t i = 0; i < nsurfaces && i < 2048; i++) { Surface *s = surfaces[i]; if (s && !s->state[kind] && !s->failed) return false; }
+    return true;
+}
+void rn_surfaces_tick(void) {   // once a frame, from rn_vk_indy.m
+    static dispatch_queue_t q; static _Atomic bool busy; static int now = -1, said; static uint32_t swept;
+    uint32_t n = MIN(nsurfaces, 2048u); if (!n) return;
+    int want = ind_rays_on || ind_surfaces_ask == 2, make = ind_surfaces_ask ? 1 : want;
+    if (want != now) { now = want; swept = 0; if (said++ < 40) RN_LOG("surfaces: %u, %s ray queries from now on\n", n, want ? "with" : "without"); }
+    // (32 a frame, over and over: the ones made since are found)
+    for (uint32_t k = 0; k < 32 && k < n; k++) { Surface *s = surfaces[swept++ % n]; void *st = s ? s->state[want] : NULL; if (st && s->p->mtl != st) s->p->mtl = st; }
+    static uint32_t ticks; if (busy || ++ticks % 15 || (rn_surfaces_ready(want) && rn_surfaces_ready(make))) return;
+    if (!q) q = dispatch_queue_create("surfaces", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    int kind = rn_surfaces_ready(want) ? make : want; busy = true;
+    dispatch_async(q, ^{
+        uint64_t t0 = rn_now(); uint32_t made = 0;
+        for (uint32_t i = 0; i < n; i++) @autoreleasepool {
+            Surface *s = surfaces[i]; if (!s || s->state[kind] || s->failed) continue;
+            MTLRenderPipelineDescriptor *d = [(__bridge MTLRenderPipelineDescriptor *)s->desc copy]; d.fragmentFunction = (__bridge id<MTLFunction>)s->fn[kind];
+            NSError *e = nil; id<MTLRenderPipelineState> st = surface_make(d, s->p->name, &e);
+            if (st) { s->state[kind] = RN_RETAIN(st); made++; }
+            else { s->failed = true; static int bad; if (bad++ < 5) RN_LOG("surfaces: %s: %s\n", s->p->name, e.localizedDescription.UTF8String); }
+        }
+        RN_LOG("surfaces: %u made %s ray queries in %.1f s\n", made, kind ? "with" : "without", (rn_now() - t0) / 1e9); busy = false;
+    });
+}
+#endif
 static RnPipeline *graphics(const VkGraphicsPipelineCreateInfo *ci) {
     id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
     RnPipeline *p = calloc(1, sizeof *p);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    id<MTLFunction> plain = nil, full = nil; (void)plain; (void)full;   // a surface's two pixel shaders (norays)
     for (uint32_t i = 0; i < ci->stageCount; i++) {
         const VkPipelineShaderStageCreateInfo *st = &ci->pStages[i];
         RnShader *s = (RnShader *)(uintptr_t)st->module;
@@ -504,6 +692,13 @@ static RnPipeline *graphics(const VkGraphicsPipelineCreateInfo *ci) {
             free(p); return NULL;
         }
         if (k == RN_VERT) d.vertexFunction = fn; else d.fragmentFunction = fn;
+#if TARGET_OS_IPHONE
+        if (k == RN_FRAG && norays()) {   // (none has a function constant that the query's version would lose: tools/norays.py's sources)
+            char name[32]; snprintf(name, sizeof name, "s_%016llx", (unsigned long long)s->hash);
+            id<MTLFunction> f = [norays() newFunctionWithName:@(name)]; if (f) f = specialized(norays(), @(name), f, st->pSpecializationInfo);
+            if (f) { plain = f; full = fn; if (!ind_rays_on) d.fragmentFunction = f; }
+        }
+#endif
         if (s->name[0]) strlcpy(p->name, s->name, sizeof p->name);
         else if (k == RN_FRAG || !p->name[0]) snprintf(p->name, sizeof p->name, "%c%016llx", k == RN_FRAG ? 'f' : 'v', (unsigned long long)s->hash);   // (Indy's: no names)
     }
@@ -601,20 +796,40 @@ static RnPipeline *graphics(const VkGraphicsPipelineCreateInfo *ci) {
     NSError *err = nil;
     uint64_t t0_rn_cost_pipe = rn_now();
     d.supportIndirectCommandBuffers = YES;   // (rn_draw.m: indirect count draws run from indirect command buffers)
-    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    id<MTLRenderPipelineState> ps = compile_wait(p->name, &err,
+        ^id(NSError **e) { return [dev newRenderPipelineStateWithDescriptor:d error:e]; },
+        ^(CompileDone done) { [dev newRenderPipelineStateWithDescriptor:d completionHandler:^(id<MTLRenderPipelineState> r, NSError *e) { done(r, e); }]; });
     rn_cost(RN_COST_PIPE, t0_rn_cost_pipe);
     if (!ps) {
         static int said; if (said++ < 20) RN_LOG("pipeline %s: %s\n", p->name, err.localizedDescription.UTF8String);
         free(p); return NULL;
     }
     p->mtl = RN_RETAIN(ps);
+#if TARGET_OS_IPHONE
+    if (plain) {
+        uint32_t i = nsurfaces++;
+        if (i < 2048) {
+            Surface *s = calloc(1, sizeof *s); s->p = p; s->desc = (void *)CFBridgingRetain(d); s->fn[0] = (void *)CFBridgingRetain(plain); s->fn[1] = (void *)CFBridgingRetain(full);
+            s->state[d.fragmentFunction == full] = p->mtl; surfaces[i] = s;
+        }
+    }
+#endif
     // fixed state set per draw
     const VkPipelineRasterizationStateCreateInfo *rs = ci->pRasterizationState;
     if (rs) {
         p->cull = rs->cullMode == VK_CULL_MODE_FRONT_BIT ? MTLCullModeFront : rs->cullMode == VK_CULL_MODE_BACK_BIT ? MTLCullModeBack : MTLCullModeNone;
         p->ccw = rs->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE;
         p->depth_bias = rs->depthBiasEnable;
+        // Clipped at the near and far plane or not: VK_EXT_depth_clip_enable says so where it is there. The game's shadow from
+        // the sun and the moon (a parallel light: 140c7b01d, 140dabfaf) turns it off this way only, so that what stands nearer
+        // to the light than the map's near plane still casts its shadow. Clipped, the wall behind the player dropped out of it,
+        // and moonlight came through the building, more of it the further they walked.
         p->clip = !rs->depthClampEnable;
+        for (const VkBaseInStructure *n = rs->pNext; n; n = n->pNext)
+            if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+                p->clip = ((const VkPipelineRasterizationDepthClipStateCreateInfoEXT *)n)->depthClipEnable;
+                static _Atomic int off; if (!p->clip) { int k = ++off; if (k == 1 || k % 100 == 0) RN_LOG("depth clip: %d pipelines ask for none (shadows of the sun and moon)\n", k); }
+            }
         p->fill_lines = rs->polygonMode == VK_POLYGON_MODE_LINE;
     }
     const VkPipelineDepthStencilStateCreateInfo *ds = ci->pDepthStencilState;
@@ -694,7 +909,12 @@ void rn_compute_create(uint64_t info, uint64_t out) {
         } else {
             NSError *err = nil;
             uint64_t t0_c = rn_now();
-            id<MTLComputePipelineState> ps = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newComputePipelineStateWithFunction:fn error:&err];
+            id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+            id<MTLComputePipelineState> ps = (__bridge_transfer id<MTLComputePipelineState>)rn_archive_compute((__bridge void *)fn);
+            char label[40]; snprintf(label, sizeof label, "c%016llx", (unsigned long long)s->hash);
+            if (!ps) ps = compile_wait(label, &err,
+                ^id(NSError **e) { return [dev newComputePipelineStateWithFunction:fn error:e]; },
+                ^(CompileDone done) { [dev newComputePipelineStateWithFunction:fn completionHandler:^(id<MTLComputePipelineState> r, NSError *e) { done(r, e); }]; });
             rn_cost(RN_COST_CPIPE, t0_c);
             if (!ps) { static int said; if (said++ < 20) RN_LOG("compute %s: %s\n", s->name, err.localizedDescription.UTF8String); }
             else {

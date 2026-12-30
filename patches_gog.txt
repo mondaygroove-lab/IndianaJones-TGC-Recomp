@@ -1,0 +1,30 @@
+# GOG addresses (exe SHA-256 16eab3f4827d...20) for the instruction patches of yoshisuga's Mac port,
+# https://github.com/yoshisuga/IndianaJones-TGC-Recomp (commit de9b3aa, Steam build 23432849), reused with the author's
+# permission. Only the addresses differ from that file. Matched by disassembly; not yet run.
+#
+# Guest instructions replaced by C: "address C code" per line, using C.<register> names.
+# KUSER_SHARED_DATA.KdDebuggerEnabled (0x7FFE02D4): no kernel debugger. The runtime maps no shared user data page, so
+# the game's read of it there faulted at startup (F_142489bbc).
+142489da4 R_rax &= ~0xffull;
+# The vegetation LOD lists the GPU gathers (gatherLODReadbackBuffer), read back two frames later: F_140cb4600 takes four
+# counts from the GPU and copies that many 8-byte entries of each list, unchecked. A count over a list's room (4096 a
+# view) read past the buffer and crashed. The last count's load, then each count held to its room (src/render/rn_vk_indy.m).
+140cb4720 R_r13 = (uint64_t)(int64_t)(int32_t)rd32(R_rcx + 0x40ull); { extern void ind_lod_counts(uint64_t, uint32_t, uint64_t *); uint64_t n_[4] = {R_rsi, R_r15, R_r12, R_r13}; ind_lod_counts(R_rcx, rds32(R_rsp + 0x80ull), n_); R_rsi = n_[0]; R_r15 = n_[1]; R_r12 = n_[2]; R_r13 = n_[3]; }
+# (debugging) a model's instance count as the engine sets it (F_140c5c4f0, param + 0x9c): logs the large ones
+140c5c8fa R_rax = rd32(R_rdi + 0x9cull); { extern void ind_inst_count(uint32_t, uint64_t, uint64_t); ind_inst_count((uint32_t)R_rax, R_rdi, R_rsp); }
+# The game loses focus: F_14072ae20 shows the pointer (ShowCursor(1) at 14072b1a3), then F_14072aa30 sets the arrow and
+# shows it again; back in front, it hides it once. Each Cmd-Tab left the count one higher, so it never went below zero
+# again: the pointer counted as visible and the Mac's own was moved to the center every frame. Only the arrow is set here.
+14072aa53 R_rsp += 8; { C.rsp = R_rsp; return; }
+# F_14072ae20 takes the mouse (hides the pointer, then moves it to the center on every mouse message) and releases it. It
+# can release twice in a row (F_14072ade0, input suspended, while already released), which left the ShowCursor count one
+# too high for good, as above. Its three ShowCursor calls set the pointer shown or hidden outright.
+14072af2d { extern void rt_cursor_show_set(int); rt_cursor_show_set((int)(R_rcx & 0xff) != 0); }
+14072b11a { extern void rt_cursor_show_set(int); rt_cursor_show_set(0); }
+14072b1a3 { extern void rt_cursor_show_set(int); rt_cursor_show_set(1); }
+# F_140894170 (every view, each frame) follows each model instance's entry in the scene's table of lists {pointer, count},
+# by its object's place (instance + 0x1e8). The game never clears that 1.5 MB table: Windows hands a block that big over
+# zeroed. Ours came back used after a map was loaded again, and a leftover entry crashed it at 140894367. The runtime
+# zeroes big blocks now (win64/runtime/kernel32.c); this check stays behind it: an entry that can't be a list is logged
+# and counts as empty, the branch the game takes for an object with none (src/render/rn_vk_indy.m).
+140894359 { extern uint32_t ind_instance_list(uint64_t, uint64_t, uint64_t); uint32_t n_ = ind_instance_list(R_rsi, R_rdi, R_r10); cf = 0; of = 0; zf = n_ == 0; sf = 0; }

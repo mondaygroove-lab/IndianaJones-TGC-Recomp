@@ -11,6 +11,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// iOS always presents in step with the display: CAMetalLayer has no displaySyncEnabled there
+#if TARGET_OS_IPHONE
+#define LAYER_VSYNC(l) ((void)(l), true)
+#define LAYER_SET_VSYNC(l, v) ((void)(l), (void)(v))
+#else
+#define LAYER_VSYNC(l) ((l).displaySyncEnabled)
+#define LAYER_SET_VSYNC(l, v) ((l).displaySyncEnabled = (v))
+#endif
+
 void rn_mtl_init(void);                // vkCreateDevice: makes the Metal 4 queues
 void *rn_mtl_queue4_present(void); void rn_cb_commit_present(void *cb);   // the present copies' queue (rn_swap.m)
 void *rn_mtl_queue4(void);             // id<MTL4CommandQueue> (Metal 4)
@@ -43,3 +52,8 @@ void rn_after_structures(void *enc, int kind, bool vertex);   // and then for th
 void rn_defer_release(void *obj);
 // a resident allocation (+1) the GPU may still use: out of the residency set and released some frames later
 void rn_defer_retire(void *obj);
+// Memory held back as little as the GPU allows (an iPhone's limit is near): on for iOS, off on a Mac; RT_RN_LEAN=0 or 1
+bool rn_lean(void);
+// for reusing what the GPU may still read: a mark taken now, and later whether every command buffer made before it has run
+uint64_t rn_cb_mark(void);
+bool rn_cb_gone(uint64_t mark);

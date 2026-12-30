@@ -8,7 +8,18 @@ typedef struct RnMemory {
     void *buffer;   // shared types: id<MTLBuffer>
     void *heap;     // RN_MEM_PRIVATE: id<MTLHeap> (placement)
     void *map;      // shared types: [buffer contents]
+    bool hollow;    // the acceleration structure pool's: no memory behind it (rn_resource.m)
 } RnMemory;
+static inline void *rn_mem_heap_of(RnMemory *m) { return m ? m->heap : NULL; }
+
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE   // GPU work waits here while the app isn't in front, and the pause waits for it to the end of the block (rn_ios.m)
+void rn_ios_enter(void); void rn_ios_leave(int *unused);
+#define RN_IOS_GATE rn_ios_enter(); __attribute__((cleanup(rn_ios_leave), unused)) int rn_ios_gate_
+void rn_swap_track(RnMemory *m, bool add);   // rn_swapout.m
+#else
+#define RN_IOS_GATE (void)0
+#endif
 
 typedef struct RnBuffer {
     VkDeviceSize size;
@@ -19,6 +30,7 @@ typedef struct RnBuffer {
     void *gpu_of; uint64_t gpu;   // mtl's gpuAddress, cached for the draw path (recomputed when mtl changes)
     uint64_t heap_off;      // placed in its memory's heap: at this offset
     bool sparse;            // a Metal 4 placement sparse buffer: the engine binds its pages (vkQueueBindSparse)
+    bool placed;            // mtl is its own object, placed in mem's heap (mem may be freed before the buffer is destroyed: never read then)
     bool sparse_binding;    // created with VK_BUFFER_CREATE_SPARSE_BINDING_BIT, however it is backed
     uint64_t fake;          // a sparse buffer whose Metal buffer is put off: the address the engine was given for it (rn_addr_real)
     bool unres;             // a sparse buffer backed whole that the engine has bound nothing into yet: not resident (free)
@@ -85,7 +97,7 @@ enum { RN_ENC_NONE, RN_ENC_RENDER, RN_ENC_COMPUTE, RN_ENC_BLIT, RN_ENC_ACCEL };
 typedef struct RnCmd {
     void *magic; RnCmdPool *pool; uint32_t level;
     void *mtl;          // id<MTLCommandBuffer> while open
-    struct RnGpuSpan *span;
+    struct RnGpuSpan *span; struct RnWho *who;   // who: of the open command buffer (rn_frame.m)
     int prof;           // RT_RN_GPUPROF: the open encoder's sample pair (rn_debug.m), -1 none   // rn_frame.m: where its execution falls on the GPU-busy clock (timestamps, rn_query.m)
     void *enc;          // id<MTLCommandEncoder>
     void *pend_rp;      // MTLRenderPassDescriptor of a render pass opened but not started yet (rn_pass.m: started at its
@@ -188,6 +200,9 @@ _Bool rn_encode_only(void);   // rn_mtl.m: RT_RN_ENCODE_ONLY=1, command buffers 
 void rn_zero_texture(void *tex);
 // The GPU-busy clock: the sum of every engine command buffer's execution time, so a timestamp pair measures the GPU
 // work between them and not the idle gaps while the CPU was still recording (rn_frame.m, read by rn_query.m)
+// what one Metal command buffer ran, for the log's GPU times (rn_debug.m): its first and last pipeline
+typedef struct RnWho { const char *first, *last; uint32_t n; } RnWho;
+void rn_who_add(const RnWho *w, double seconds);
 typedef struct RnGpuSpan {
     _Atomic uint64_t start, end;
     _Atomic int refs;   // Metal command buffers whose handlers still use it
@@ -241,6 +256,7 @@ uint32_t rn_slot_of(const RnSetLayout *l, uint32_t binding, uint32_t element, ui
 uint32_t rn_compare(VkCompareOp op);   // MTLCompareFunction (rn_image.m)
 
 static inline void rn_trail(RnCmd *cmd, const char *name) {
+    if (cmd->who) { if (!cmd->who->first) cmd->who->first = name; cmd->who->last = name; cmd->who->n++; }
     RnGpuSpan *sp = cmd->span;
     if (!sp || (sp->ntrail && sp->trail[(sp->ntrail - 1) % 32] == name)) return;
     sp->trail[sp->ntrail++ % 32] = name;

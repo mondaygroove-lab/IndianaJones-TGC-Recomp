@@ -74,7 +74,11 @@ static void capture_tick(int f) {
         RN_LOG("capture: written to %s/capture-%d.gputrace\n", dir, serial);
         return;
     }
+#if TARGET_OS_IPHONE
+    bool d = false, go = false;   // (no key state to ask for: the trigger file below)
+#else
     bool d = CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)key), go = d && !down;
+#endif
     down = d;
     if (!go && f % 30 == 0) {
         char trig[1100]; snprintf(trig, sizeof trig, "%s/capture-now", dir);
@@ -569,7 +573,145 @@ static double prof_ns_per_tick;
 static id prof_heaps[PROF_N / PROF_PER_SB], prof_heap;   // id<MTL4CounterHeap> (4096 entries at most each), 2 timestamps an encoder (mach ticks); prof_heap: they exist
 #define HEAP(i) ((id<MTL4CounterHeap>)prof_heaps[(i) / PROF_PER_SB])
 #define HSLOT(i) (2 * ((i) % PROF_PER_SB))
+// On while the MEASURE button (rn_vk_indy.m) looks closer; the pass times come with the 5 s report below. And where the CPU
+// is: the running threads 200 times a second, counted by 128 bytes of code, the most seen into the log (offsets in the
+// app's file, named outside; other libraries by their nearest name).
+static _Atomic int prof_live = -1;   // -1: never asked for
+#include <mach/thread_act.h>
+#include <mach-o/dyld.h>
+#include <dlfcn.h>
+#include <mach-o/getsect.h>
+#define PCS 16384
+typedef struct { uint64_t at; uint32_t n; } PcCount;
+static int pc_cmp(const void *a, const void *b) { uint32_t x = ((const PcCount *)a)->n, y = ((const PcCount *)b)->n; return x < y ? 1 : x > y ? -1 : 0; }
+// Who asked: the first of our own return addresses above a thread that is inside a system library, or that waits (the
+// threads over 10 % of a core only: the job workers). Read with vm_read_overwrite: the thread runs on meanwhile.
+#define STACKS 4096
+typedef struct { uint64_t at[6]; uint32_t n, waits; } Stack;
+static int stack_cmp(const void *a, const void *b) { uint32_t x = ((const Stack *)a)->n, y = ((const Stack *)b)->n; return x < y ? 1 : x > y ? -1 : 0; }
+static void stack_add(Stack *t, const arm_thread_state64_t *st, bool waits, uint64_t own, uint64_t end) {
+    Stack s = { .n = 1, .waits = waits }; int k = 0; uint64_t pc = (uint64_t)arm_thread_state64_get_pc(*st);
+    if (pc >= own && pc < end) s.at[k++] = (pc - own) & ~127ull; uint64_t fp = (uint64_t)arm_thread_state64_get_fp(*st);
+    for (int i = 0; i < 40 && k < 6 && fp && !(fp & 7); i++) {
+        uint64_t f[2]; vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof f, (vm_address_t)f, &got) != KERN_SUCCESS || got != sizeof f) break;
+        uint64_t lr = f[1] & 0xfffffffffull;   // (without a pointer's signature)
+        if (lr >= own && lr < end) s.at[k++] = lr - own;
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    if (!k) return;
+    uint64_t h = waits; for (int i = 0; i < 6; i++) h = (h ^ s.at[i]) * 0x9e3779b97f4a7c15ull;
+    for (uint32_t j = (uint32_t)(h >> 40) % STACKS, i = 0; i < 64; i++, j = (j + 1) % STACKS) {
+        if (!t[j].n) { t[j] = s; return; }
+        if (t[j].waits == s.waits && !memcmp(t[j].at, s.at, sizeof s.at)) { t[j].n++; return; }
+    }
+}
+// The job workers: the threads over 10 % of a core that are not the top class already. Ports with a reference: workers_drop.
+#define WORKERS 8
+static int workers_find(thread_t *w) {
+    thread_act_array_t th = NULL; mach_msg_type_number_t n = 0; int k = 0; thread_t self = mach_thread_self();
+    if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) n = 0;
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        thread_basic_info_data_t b = {0}; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+        if (k < WORKERS && th[i] != self && thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&b, &c) == KERN_SUCCESS && b.cpu_usage > TH_USAGE_SCALE * 15 / 100) w[k++] = th[i];
+        else mach_port_deallocate(mach_task_self(), th[i]);
+    }
+    if (th) vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
+    mach_port_deallocate(mach_task_self(), self); return k;
+}
+static void workers_drop(thread_t *w, int n) { for (int i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), w[i]); }
+// The job workers in the class above theirs, which the fast cores take first: 7 ms a frame less of 63 while the phone is not
+// hot, nothing once it is (logs 41 and 42). From one thread only (workers_first, rn_vk_indy.m), every now and then: the ones
+// that are busy by now are added. Their ports are kept, so that a name can't come to mean another thread.
+#include <pthread/qos.h>
+void rn_workers_sync(bool on) {
+    static struct { thread_t t; pthread_override_t o; } up[WORKERS]; static int n, said; int was = n;
+    if (!on) {
+        for (int i = 0; i < n; i++) { pthread_override_qos_class_end_np(up[i].o); mach_port_deallocate(mach_task_self(), up[i].t); }
+        if ((n = 0, was) && said++ < 40) RN_LOG("workers: back to their own class\n");
+        return;
+    }
+    thread_t w[WORKERS]; int k = workers_find(w);
+    for (int i = 0; i < k; i++) {
+        bool has = n == WORKERS; for (int j = 0; j < n; j++) has |= up[j].t == w[i];
+        pthread_t t = has ? NULL : pthread_from_mach_thread_np(w[i]);
+        pthread_override_t o = t ? pthread_override_qos_class_start_np(t, QOS_CLASS_USER_INTERACTIVE, 0) : NULL;
+        if (o) { up[n].t = w[i]; up[n++].o = o; } else mach_port_deallocate(mach_task_self(), w[i]);
+    }
+    if (n != was && said++ < 40) RN_LOG("workers: %d busy threads first in line for the fast cores\n", n);
+}
+// What the frame waits for: the workers are looked at some 500 times a second, and when only one of them runs, where it is
+static void *alone_look(void *arg) {
+    (void)arg; pthread_setname_np("cpu alone"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    Stack *t = calloc(STACKS, sizeof *t); if (!t) return NULL;
+    const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(0); uint64_t own = (uint64_t)mh; unsigned long text = 0; getsegmentdata(mh, "__TEXT", &text);
+    thread_t w[WORKERS]; int k = workers_find(w); uint32_t looks = 0, by[WORKERS + 1] = {0};
+    for (; prof_live == 1 && looks < 20000; looks++) {
+        int run = 0; thread_t one = 0;
+        for (int i = 0; i < k; i++) {
+            thread_basic_info_data_t b = {0}; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(w[i], THREAD_BASIC_INFO, (thread_info_t)&b, &c) == KERN_SUCCESS && b.run_state == TH_STATE_RUNNING) { run++; one = w[i]; }
+        }
+        by[run]++;
+        arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+        if (run == 1 && thread_get_state(one, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) stack_add(t, &st, false, own, own + text);
+        usleep(1500);
+    }
+    workers_drop(w, k); qsort(t, STACKS, sizeof *t, stack_cmp);
+    double all = looks ? looks : 1;
+    RN_LOG("cpu alone: %u looks at %d workers; running at a time: none %.0f %%, 1 %.0f, 2 %.0f, 3 %.0f, 4 %.0f, 5 %.0f, more %.0f; when one runs:\n", looks, k,
+           100 * by[0] / all, 100 * by[1] / all, 100 * by[2] / all, 100 * by[3] / all, 100 * by[4] / all, 100 * by[5] / all, 100 * (by[6] + by[7] + by[8]) / all);
+    for (int i = 0; i < 150 && t[i].n > 1; i++) { const uint64_t *a = t[i].at;
+        RN_LOG("  alone %5.2f %%  0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", 100 * t[i].n / all, a[0], a[1], a[2], a[3], a[4], a[5]); }
+    free(t); return NULL;
+}
+static void *pc_look(void *arg) {
+    (void)arg; pthread_setname_np("cpu look"); PcCount *t = calloc(PCS, sizeof *t); if (!t) return NULL;
+    Stack *stacks = calloc(STACKS, sizeof *stacks); const struct mach_header_64 *own_mh = (const void *)_dyld_get_image_header(0);
+    uint64_t own0 = (uint64_t)own_mh; unsigned long text = 0; getsegmentdata(own_mh, "__TEXT", &text);
+    thread_t self = mach_thread_self(); uint32_t all = 0, ticks = 0;
+    for (; prof_live == 1 && ticks < 3000; ticks++) {
+        thread_act_array_t th = NULL; mach_msg_type_number_t n = 0;
+        if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) break;
+        for (mach_msg_type_number_t i = 0; i < n; i++) {
+            thread_basic_info_data_t b = {0}; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT; arm_thread_state64_t st;
+            if (th[i] != self && thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&b, &c) == KERN_SUCCESS && b.run_state == TH_STATE_RUNNING) {
+                c = ARM_THREAD_STATE64_COUNT;
+                if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+                    uint64_t at = (uint64_t)arm_thread_state64_get_pc(st) & ~127ull; uint32_t h = (uint32_t)((at >> 7) * 2654435761u) % PCS;
+                    for (int k = 0; k < 64; k++, h = (h + 1) % PCS) if (t[h].at == at || !t[h].at) { t[h].at = at; t[h].n++; break; }
+                    all++;
+                }
+            }
+            c = ARM_THREAD_STATE64_COUNT;
+            if (stacks && th[i] != self && b.cpu_usage > TH_USAGE_SCALE / 10 && thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+                uint64_t pc = (uint64_t)arm_thread_state64_get_pc(st); bool waits = b.run_state != TH_STATE_RUNNING;
+                if (waits || pc < own0 || pc >= own0 + text) stack_add(stacks, &st, waits, own0, own0 + text);
+            }
+            mach_port_deallocate(mach_task_self(), th[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
+        usleep(5000);
+    }
+    qsort(t, PCS, sizeof *t, pc_cmp);
+    const void *own = _dyld_get_image_header(0);
+    RN_LOG("cpu look: %u samples in %u looks, %.1f threads running at a time; the most seen:\n", all, ticks, ticks ? (double)all / ticks : 0);
+    for (int i = 0; i < 70 && t[i].n; i++) {
+        Dl_info d = {0}; bool mine = dladdr((void *)t[i].at, &d) && d.dli_fbase == own;
+        if (mine) RN_LOG("  cpu %4.1f %%  app+0x%llx\n", 100.0 * t[i].n / all, (unsigned long long)(t[i].at - (uint64_t)own));
+        else { const char *lib = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL; RN_LOG("  cpu %4.1f %%  %s %s\n", 100.0 * t[i].n / all, lib ? lib + 1 : "?", d.dli_sname ? d.dli_sname : "?"); }
+    }
+    if (stacks) {
+        qsort(stacks, STACKS, sizeof *stacks, stack_cmp);
+        for (int i = 0; i < 60 && stacks[i].n > 1; i++) { const uint64_t *a = stacks[i].at;
+            RN_LOG("  from %5.2f %s  0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", ticks ? (double)stacks[i].n / ticks : 0, stacks[i].waits ? "waits " : "system", a[0], a[1], a[2], a[3], a[4], a[5]); }
+        free(stacks);
+    }
+    free(t); mach_port_deallocate(mach_task_self(), self); return NULL;
+}
 bool rn_prof_on(void) {
+    if (prof_live >= 0) return prof_live && prof_heap;
     static int on = -1;
     if (on < 0) {
         on = 0;
@@ -588,6 +730,23 @@ bool rn_prof_on(void) {
         }
     }
     return on;
+}
+void rn_prof_live(bool on) {
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        static dispatch_once_t once;
+        if (on && getenv("RT_RN_LIVE_PASSES")) dispatch_once(&once, ^{   // (the CPU is what is asked about now: no memory for these, no time spent on them)
+            if (prof_heap) return;
+            id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl); NSError *err = nil; id all[PROF_N / PROF_PER_SB]; int k = 0;
+            MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2 * PROF_PER_SB;
+            for (; k < PROF_N / PROF_PER_SB; k++) if (!(all[k] = [dev newCounterHeapWithDescriptor:hd error:&err])) break;
+            mach_timebase_info_data_t tb; mach_timebase_info(&tb); prof_ns_per_tick = (double)tb.numer / tb.denom;
+            if (k == PROF_N / PROF_PER_SB) { for (int i = 0; i < k; i++) prof_heaps[i] = all[i]; prof_heap = all[0]; }
+            RN_LOG("gpu profiler %s\n", prof_heap ? "ready" : err.localizedDescription.UTF8String ?: "not available");
+        });
+    }
+    prof_live = on;
+    pthread_t t; if (on && !pthread_create(&t, NULL, pc_look, NULL)) pthread_detach(t);
+    if (on && !pthread_create(&t, NULL, alone_look, NULL)) pthread_detach(t);
 }
 // stats: per name, summed until the next report
 #define PROF_NAMES 1024
@@ -648,7 +807,7 @@ void rn_prof_name(RnCmd *cmd, const char *name) {
     e->ndisp++;
 }
 _Bool rn_prof_same(RnCmd *cmd, const char *name) { return cmd->prof < 0 || !prof_e[cmd->prof].name || prof_e[cmd->prof].name == name; }
-void rn_prof_frame(void) { if (prof_heap) prof_report(); }
+void rn_prof_frame(void) { if (prof_heap && prof_live < 0) prof_report(); }
 // the encoder's first and last timestamp (rn_pass.m / above when it is made, rn_enc_end before it ends)
 void rn_prof_begin(RnCmd *cmd, void *enc, int kind) {
     if (!prof_heap || cmd->prof < 0 || !enc) return;
@@ -737,7 +896,14 @@ void rn_dbg_pass_traffic(void *rpp) {
 }
 // Is memory short? What macOS had to bring back for the game since the last line (pages it had compressed, pages read
 // from disk), and every 30 seconds where the game's memory is: by kind of region, and the largest regions.
+#if TARGET_OS_IPHONE
+#include <mach/mach.h>   // (mach_vm.h is not for iOS; vm_* takes the same 64-bit addresses)
+#define mach_vm_address_t vm_address_t
+#define mach_vm_size_t vm_size_t
+#define mach_vm_region_recurse vm_region_recurse_64
+#else
 #include <mach/mach_vm.h>
+#endif
 typedef struct { uint64_t at, size, in, out; uint32_t tag; } MemRegion;   // in: in memory, out: compressed or swapped out
 static int region_cmp(const void *a, const void *b) {
     uint64_t x = ((const MemRegion *)a)->in + ((const MemRegion *)a)->out, y = ((const MemRegion *)b)->in + ((const MemRegion *)b)->out;
@@ -774,9 +940,14 @@ static void paging_report(double f) {
 }
 // What the CPU spends on a frame, from the processor's own counters (macOS keeps them per process): instructions and
 // clock cycles, on the fast cores and the efficiency ones. More instructions: more work. Fewer cycles a second: slower cores.
+#if !TARGET_OS_IPHONE
 #include <libproc.h>
+#endif
 #include <sys/resource.h>
 #include <mach/mach_time.h>
+#if TARGET_OS_IPHONE
+static void work_report(double f) {}   // (libproc is not for iOS)
+#else
 static void work_report(double f) {
     static struct rusage_info_v6 was; static bool have;
     struct rusage_info_v6 r;
@@ -794,6 +965,7 @@ static void work_report(double f) {
     }
     was = r; have = true;
 }
+#endif
 // RT_RN_CPU_PROF=file: where the running threads are, 200 times a second, appended as {ms, thread, pc, lr} (4 x 8
 // bytes) after a header {magic, the image's load address, the clock at ms 0}; tools outside name the addresses. No thread is suspended by us.
 #include <mach-o/dyld.h>
@@ -849,6 +1021,61 @@ void rn_count_site(int site) { sites[site & 15]++; }
 // after (it was committed and still did not start). Also the time from a commit to its start, summed.
 static _Atomic uint64_t gap_cpu_ns, gap_gpu_ns, gap_lat_ns, gap_present_ns;
 static double gap_after_ms;   // the last report's idle after commit, a frame (a stall prints the timeline)
+// Where the cores' time goes: how busy the phone's cores are with everything (other processes too), and, for the busiest
+// threads, their time by core type with its clock speed, instructions a cycle and the share spent inside iOS. The
+// workers were ready to run 3/4 of the time and got half a core each, with the app using 3 cores of 6 (log 44).
+#include <mach/mach_host.h>
+#include <mach/processor_info.h>
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
+typedef struct { uint16_t levels, r0; uint32_t r1; struct { uint64_t instructions, cycles, user, system, energy; } at[4]; } ThreadCounts;   // PROC_PIDTHREADCOUNTS, 34
+// How busy each core was since the last call with the same `slot` (one per caller), everything on the phone counted
+void rn_cores_line(int slot, char *line, size_t room) {
+    static uint32_t was[2][32][CPU_STATE_MAX]; static bool any[2]; processor_info_array_t in; mach_msg_type_number_t c; natural_t n; size_t at = 0; line[0] = 0;
+    static mach_port_t host; if (!host) host = mach_host_self();
+    if (host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &n, &in, &c) != KERN_SUCCESS) return;
+    for (natural_t i = 0; i < n && i < 32; i++) {
+        const uint32_t *t = (const uint32_t *)in + i * CPU_STATE_MAX; uint32_t d[CPU_STATE_MAX], all = 0;
+        for (int k = 0; k < CPU_STATE_MAX; k++) { d[k] = t[k] - was[slot][i][k]; all += d[k]; was[slot][i][k] = t[k]; }
+        if (any[slot] && all && at + 12 < room) at += (size_t)snprintf(line + at, room - at, "%s%u%%", at ? " " : "", (all - d[CPU_STATE_IDLE]) * 100 / all);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)in, c * sizeof(integer_t)); any[slot] = true;
+}
+static void cores_report(void) {
+    static uint32_t load0[32][CPU_STATE_MAX]; static bool any; processor_info_array_t in; mach_msg_type_number_t c; natural_t n; char line[600]; int at = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &n, &in, &c) == KERN_SUCCESS) {
+        for (natural_t i = 0; i < n && i < 32; i++) {
+            const uint32_t *t = (const uint32_t *)in + i * CPU_STATE_MAX; uint32_t d[CPU_STATE_MAX], all = 0;
+            for (int k = 0; k < CPU_STATE_MAX; k++) { d[k] = t[k] - load0[i][k]; all += d[k]; load0[i][k] = t[k]; }
+            if (any && all) at += snprintf(line + at, sizeof line - at, " %u%% (%u%% in iOS)", (all - d[CPU_STATE_IDLE]) * 100 / all, d[CPU_STATE_SYSTEM] * 100 / all);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)in, c * sizeof(integer_t));
+        if (at) RN_LOG("cores busy with everything on the phone:%s\n", line);
+        any = true;
+    } else { static int said; if (!said++) RN_LOG("cores busy: iOS does not say\n"); }
+    typedef struct { uint64_t id; ThreadCounts v; } Row; static Row prev[256], cur[256]; static uint32_t nprev; static uint64_t last;
+    thread_act_array_t th; mach_msg_type_number_t m = 0; if (task_threads(mach_task_self(), &th, &m) != KERN_SUCCESS) return;
+    uint64_t now = rn_now(); double wall = last ? (double)(now - last) : 0; last = now; uint32_t ncur = 0, said = 0, failed = 0; mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double ns = (double)tb.numer / tb.denom;
+    for (mach_msg_type_number_t i = 0; i < m; i++) {
+        thread_identifier_info_data_t ii; mach_msg_type_number_t ci = THREAD_IDENTIFIER_INFO_COUNT;
+        if (ncur < 256 && thread_info(th[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &ci) == KERN_SUCCESS) {
+            Row *r = &cur[ncur]; memset(r, 0, sizeof *r); r->id = ii.thread_id;
+            if (proc_pidinfo(getpid(), 34, ii.thread_id, &r->v, sizeof r->v) < 8) failed++;
+            else {
+                ncur++; const Row *o = NULL; for (uint32_t k = 0; k < nprev; k++) if (prev[k].id == r->id) { o = &prev[k]; break; }
+                double all = 0; at = 0; line[0] = 0;
+                for (int l = 0; o && wall > 0 && l < r->v.levels && l < 4; l++) {
+                    typeof(r->v.at[0]) a = r->v.at[l], b = o->v.at[l]; double sy = (a.system - b.system) * ns, t = (a.user - b.user) * ns + sy, cy = a.cycles - b.cycles; all += t;
+                    if (t > 0) at += snprintf(line + at, sizeof line - at, "; type %d: %.0f%% at %.2f GHz, %.2f instructions a cycle, %.0f%% of it in iOS", l, 100 * t / wall, cy / t, cy ? (a.instructions - b.instructions) / cy : 0, 100 * sy / t);
+                }
+                if (all > wall * 0.15 && said++ < 10) RN_LOG("thread of %.0f%% of a core%s\n", 100 * all / wall, line);
+            }
+        }
+        mach_port_deallocate(mach_task_self(), th[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)th, m * sizeof *th); memcpy(prev, cur, sizeof prev); nprev = ncur;
+    static int f; if (failed && !ncur && !f++) RN_LOG("thread counters: iOS does not give them\n");
+}
 // every thread that used more than 2 % of a core since the last call, by name: which threads the frame's CPU time
 // goes to (the game's workers, Metal's submission and completion queues), read from inside the process
 static void threads_report(void) {
@@ -893,12 +1120,127 @@ void rn_gap_add(double commit, double start, double end, int tag) {
     pthread_mutex_unlock(&mu);
 }
 void rn_count_add(int what) { counts[what < 0 || what > 7 ? 7 : what]++; }
+// ---------------- freezes on the phone ----------------
+// A frame that takes over a quarter of a second in a level gets a line of its own: what the time went to. Once it is
+// 300 ms late, a thread that watches notes where the presenting thread and every running one are (offsets in the app's
+// file, for atos on the build's own copy; names in the system's libraries).
+#if TARGET_OS_IPHONE
+#include <dlfcn.h>
+static _Atomic uint64_t frame_at; static _Atomic uint32_t frame_thread;
+bool rn_ios_paused_since(uint64_t t);   // rn_ios.m
+static bool in_level(void) { return *(const volatile uint32_t *)(uintptr_t)0x144c6c514ull == 2; }   // (F_140f1e590)
+static void *freeze_watch(void *arg) {
+    pthread_setname_np("freeze watch"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    enum { TH = 10, DEPTH = 14 };
+    static uint64_t pc[TH][DEPTH]; char name[TH][32]; bool run[TH]; uint64_t told = 0; int said = 0;
+    thread_t self = mach_thread_self();
+    while (said < 40) {
+        usleep(50000);
+        uint64_t at = frame_at;
+        if (!at || at == told || rn_now() - at < 300000000ull || !in_level() || rn_ios_paused_since(at)) continue;
+        told = at; said++;
+        thread_act_array_t th; mach_msg_type_number_t n = 0; int k = 0;
+        if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) continue;
+        for (int pass = 0; pass < 2; pass++) for (mach_msg_type_number_t i = 0; i < n && k < TH; i++) {   // (the presenting one first)
+            if (th[i] == self || (th[i] == frame_thread) != (pass == 0)) continue;
+            thread_basic_info_data_t b; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&b, &c) != KERN_SUCCESS || (pass && b.run_state != TH_STATE_RUNNING && b.run_state != TH_STATE_UNINTERRUPTIBLE)) continue;
+            pthread_t pt = pthread_from_mach_thread_np(th[i]); name[k][0] = 0; if (pt) pthread_getname_np(pt, name[k], sizeof name[k]);
+            run[k] = b.run_state == TH_STATE_RUNNING; memset(pc[k], 0, sizeof pc[k]);
+            if (thread_suspend(th[i]) != KERN_SUCCESS) continue;   // (nothing here may take a lock until it goes on)
+            arm_thread_state64_t st; c = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+                uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st), two[2]; vm_size_t got;
+                pc[k][0] = (uint64_t)arm_thread_state64_get_pc(st); pc[k][1] = (uint64_t)arm_thread_state64_get_lr(st);
+                for (int d = 2; d < DEPTH && fp && !(fp & 7); d++) {
+                    if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)two, &got) != KERN_SUCCESS || two[0] <= fp) break;
+                    pc[k][d] = two[1]; fp = two[0];
+                }
+            }
+            thread_resume(th[i]); k++;
+        }
+        for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
+        vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
+        const void *app = _dyld_get_image_header(0);
+        for (int i = 0; i < k; i++) {
+            char line[900]; int o = 0;
+            for (int d = 0; d < DEPTH && o < 780; d++) {
+                uint64_t a = pc[i][d] & 0x7fffffffffffull; Dl_info di; if (!a) continue;   // (without its signature)
+                if (!dladdr((void *)(uintptr_t)a, &di)) o += snprintf(line + o, sizeof line - o, " ?");
+                else if (di.dli_fbase == app) o += snprintf(line + o, sizeof line - o, " +%llx", a - (uint64_t)(uintptr_t)app);
+                else o += snprintf(line + o, sizeof line - o, " %.40s", di.dli_sname ? di.dli_sname : "?");
+            }
+            line[o] = 0;
+            RN_LOG("freeze %d: %s%s (%s):%s\n", said, i || !frame_thread ? "" : "presenting thread ", name[i][0] ? name[i] : "unnamed", run[i] ? "running" : "waiting", line);
+        }
+    }
+    return NULL;
+}
+static void freeze_frame(uint64_t now) {
+    static struct { uint64_t t, cpu, back, gpu, wait[RN_WAIT_N], cost[RN_COST_N], made[RN_COST_N]; int32_t disk, faults; } was, is; static uint64_t prev; static uint32_t said;
+    if (!prev) { pthread_t t; if (!pthread_create(&t, NULL, freeze_watch, NULL)) pthread_detach(t); }
+    uint64_t dt = prev && !rn_ios_paused_since(prev) ? now - prev : 0; prev = now;
+    frame_thread = pthread_mach_thread_np(pthread_self()); frame_at = now;
+    bool froze = dt > 250000000ull && in_level() && said < 400;
+    if (!froze && now - was.t < 250000000ull) return;   // (what a freeze is measured from: at most a quarter of a second before it)
+    task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; task_events_info_data_t ev; mach_msg_type_number_t ec = TASK_EVENTS_INFO_COUNT; struct rusage ru;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) != KERN_SUCCESS || task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &ec) != KERN_SUCCESS || getrusage(RUSAGE_SELF, &ru)) return;
+    is.t = now; is.back = vi.decompressions; is.disk = ev.pageins; is.faults = ev.faults; is.gpu = rn_gpu_all_ns;
+    is.cpu = (uint64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 + (uint64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+    for (int k = 0; k < RN_WAIT_N; k++) is.wait[k] = wait_ns[k];
+    for (int k = 0; k < RN_COST_N; k++) { is.cost[k] = rn_cost_ns[k]; is.made[k] = rn_cost_cnt[k]; }
+    if (froze) {
+        said++;
+        #define W(k) ((is.wait[k] >= was.wait[k] ? is.wait[k] - was.wait[k] : is.wait[k]) / 1e6)
+        RN_LOG("freeze: %.0f ms (counted over %.0f): CPU %.0f ms on all cores, GPU %.0f; waited for drawable %.0f, frames in flight %.0f, fences %.0f, semaphores %.0f, queries %.0f, ring %.0f; "
+               "made pipelines %llu (%.0f ms), compute %llu (%.0f), textures %llu (%.0f), heaps %llu (%.0f); pages uncompressed %llu, from disk %d, faults %d; %lld MB used, %.0f compressed\n",
+               dt / 1e6, (is.t - was.t) / 1e6, (is.cpu - was.cpu) / 1e3, (is.gpu - was.gpu) / 1e6, W(0), W(1), W(2), W(3), W(4), W(5),
+               is.made[0] - was.made[0], (is.cost[0] - was.cost[0]) / 1e6, is.made[1] - was.made[1], (is.cost[1] - was.cost[1]) / 1e6, is.made[2] - was.made[2], (is.cost[2] - was.cost[2]) / 1e6,
+               is.made[3] - was.made[3], (is.cost[3] - was.cost[3]) / 1e6, is.back - was.back, is.disk - was.disk, is.faults - was.faults, (long long)(vi.phys_footprint >> 20), vi.compressed / 1048576.0);
+        // a GPU stall, not work of the game's: the frame before was still not done after frame_submitted's 100 ms
+        if (dt > 1500000000ull && W(1) >= 90) { extern void ind_gpu_stalled(double); ind_gpu_stalled(dt / 1e6); }
+        #undef W
+    }
+    was = is;
+}
+#endif
+// GPU time by command buffer: the start and end Metal reports for each anyway, so it costs the GPU nothing. Added up by the
+// first pipeline each ran (a pass begins with the same one every frame); time two of them share counts for the first.
+static struct { char first[72], last[72]; double s; uint32_t n, pipes; } who_t[256]; static uint32_t who_n; static pthread_mutex_t who_mu = PTHREAD_MUTEX_INITIALIZER;
+void rn_who_add(const RnWho *w, double seconds) {
+    if (seconds <= 0) return;
+    const char *first = w->first ? w->first : "(copies, builds or draw lists)"; uint32_t k = 0;
+    pthread_mutex_lock(&who_mu);
+    while (k < who_n && strncmp(who_t[k].first, first, sizeof who_t[k].first - 1)) k++;
+    if (k < 256) {
+        if (k == who_n) { who_n++; memset(&who_t[k], 0, sizeof who_t[k]); snprintf(who_t[k].first, sizeof who_t[k].first, "%s", first); }
+        if (w->last) snprintf(who_t[k].last, sizeof who_t[k].last, "%s", w->last);
+        who_t[k].s += seconds; who_t[k].n++; who_t[k].pipes += w->n;
+    }
+    pthread_mutex_unlock(&who_mu);
+}
+static int who_cmp(const void *a, const void *b) { double x = ((const typeof(who_t[0]) *)a)->s, y = ((const typeof(who_t[0]) *)b)->s; return x < y ? 1 : x > y ? -1 : 0; }
+static void who_report(double frames) {
+    static typeof(who_t) v; uint32_t n; double all = 0;   // (one thread reports)
+    pthread_mutex_lock(&who_mu); memcpy(v, who_t, sizeof v); n = who_n; who_n = 0; pthread_mutex_unlock(&who_mu);
+    if (!n) return;
+    qsort(v, n, sizeof *v, who_cmp); for (uint32_t i = 0; i < n; i++) all += v[i].s;
+    RN_LOG("GPU time a frame by command buffer: %.1f ms in all, %u kinds; the longest:\n", all * 1e3 / frames, n);
+    for (uint32_t i = 0; i < n && i < 16; i++) RN_LOG("  gpu %5.2f ms  %4.1f a frame, %5.0f draws and dispatches  from %s to %s\n", v[i].s * 1e3 / frames, v[i].n / frames, v[i].pipes / frames, v[i].first, v[i].last[0] ? v[i].last : "-");
+}
 static void budget_frame(void) {
     static uint64_t t0, busy0, all0; static uint32_t frames;
     uint64_t now = rn_now();
+#if TARGET_OS_IPHONE
+    freeze_frame(now);
+#endif
     if (!t0) { t0 = now; busy0 = rn_gpu_busy_ns; all0 = rn_gpu_all_ns; }
     frames++;
+#if TARGET_OS_IPHONE
+    if (now - t0 < 30000000000ull) return;   // (on this thread, and it looks at every thread of the app: less often on a phone)
+#else
     if (now - t0 < 5000000000ull) return;
+#endif
     double f = frames, w[RN_WAIT_N], blocked = 0;
     for (int k = 0; k < RN_WAIT_N; k++) { w[k] = atomic_exchange(&wait_ns[k], 0) / 1e6 / f; atomic_store(&wait_cnt[k], 0); blocked += w[k]; }
     uint64_t busy = rn_gpu_busy_ns, all = rn_gpu_all_ns;
@@ -939,7 +1281,7 @@ static void budget_frame(void) {
         RN_LOG("machine: thermal state %s; this core (cpu %zu) runs at %.0f %% of its best speed (%.0f us for the test loop, best %.0f)\n",
                ts >= 0 && ts < 4 ? names[ts] : "?", cpu, 100.0 * best / took, took / 1e3, best / 1e3);
     }
-    threads_report();
+    threads_report(); cores_report(); who_report(f);
     traffic_report(f);
     tl_dump(gap_after_ms > 3.0);
     paging_report(f);
@@ -959,7 +1301,7 @@ static void budget_frame(void) {
         int sets = rn_resident_stats(&largest, &all);
         RN_LOG("residency sets: %d, the largest %.0f MB of %.0f MB\n", sets, largest / 1048576.0, all / 1048576.0);
     }
-    if (prof_heap) {
+    if (prof_heap && prof_live) {
         pthread_mutex_lock(&prof_mu);
         typeof(prof_s[0]) *v = malloc(sizeof prof_s); memcpy(v, prof_s, sizeof prof_s); memset(prof_s, 0, sizeof prof_s);
         pthread_mutex_unlock(&prof_mu);

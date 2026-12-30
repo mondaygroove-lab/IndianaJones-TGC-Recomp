@@ -1,0 +1,355 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PreferenceSpecifiers</key>
+	<array>
+		<dict>
+			<key>FooterText</key>
+			<string>Skips the logo videos at startup. Takes effect the next time the game is opened.</string>
+			<key>Title</key>
+			<string>Startup</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>skip_intro</string>
+			<key>Title</key>
+			<string>Skip intro videos</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>GPU memory for the game: how much the game may size its textures and buffers to (it shares the app's memory on iPhone). 1 GB is experimental: the least memory, which helps the game survive Control Center, notifications and app switching; if something looks wrong or fails to load, go back to 1.5 GB. Resolution: the display the game is offered (FX on the key row upscales it to the screen with MetalFX). Texture pool: the game's texture streaming pool; smaller uses less memory, with blurrier textures up close (768 MB is experimental: if menu text goes missing, go back to 1 GB). 16-bit shadow maps (on by default; off: full quality): the shadow maps at half the memory, about 160 MB less, and about 15% less GPU time for shadows, with slightly coarser shadows. Geometry pool: the memory the game keeps for level geometry; smaller saves memory, but if parts of a level are missing or a level fails to load, go back up a step. Ray tracing needs more memory. Takes effect the next time the game is opened. Save GPU memory when switching apps (experimental): when you leave the game, its GPU memory is written to storage so iOS keeps it running in the background; coming back takes a second or two longer. Turn it off if textures or geometry look broken after switching back. Dynamic resolution: the game lowers its resolution in heavy scenes to hold the frame rate, and raises it again after; takes effect the next time the game is opened. When the phone gets hot the frame rate is capped at 30 fps (24 fps if very hot) until it cools.</string>
+			<key>Title</key>
+			<string>Graphics</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>2048</integer>
+			<key>Key</key>
+			<string>vram_mb</string>
+			<key>Title</key>
+			<string>GPU memory for the game</string>
+			<key>Titles</key>
+			<array>
+				<string>1 GB (experimental)</string>
+				<string>1.5 GB</string>
+				<string>2 GB</string>
+				<string>3 GB</string>
+				<string>4 GB</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<integer>1024</integer>
+				<integer>1536</integer>
+				<integer>2048</integer>
+				<integer>3072</integer>
+				<integer>4096</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>100</integer>
+			<key>Key</key>
+			<string>resolution_pct</string>
+			<key>Title</key>
+			<string>Resolution</string>
+			<key>Titles</key>
+			<array>
+				<string>Full screen</string>
+				<string>75%</string>
+				<string>50%</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<integer>100</integer>
+				<integer>75</integer>
+				<integer>50</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>1024</integer>
+			<key>Key</key>
+			<string>texture_pool_mb</string>
+			<key>Title</key>
+			<string>Texture pool</string>
+			<key>Titles</key>
+			<array>
+				<string>768 MB (experimental)</string>
+				<string>1 GB</string>
+				<string>1.5 GB</string>
+				<string>2 GB</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<integer>768</integer>
+				<integer>1024</integer>
+				<integer>1536</integer>
+				<integer>2048</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>shadow_16bit</string>
+			<key>Title</key>
+			<string>16-bit shadow maps</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>672</integer>
+			<key>Key</key>
+			<string>geometry_capacity_mb</string>
+			<key>Title</key>
+			<string>Geometry pool</string>
+			<key>Titles</key>
+			<array>
+				<string>672 MB (game)</string>
+				<string>576 MB (experimental)</string>
+				<string>512 MB (experimental)</string>
+				<string>448 MB (experimental)</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<integer>672</integer>
+				<integer>576</integer>
+				<integer>512</integer>
+				<integer>448</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>gpu_swap</string>
+			<key>Title</key>
+			<string>Save GPU memory when switching apps</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Key</key>
+			<string>fps_cap</string>
+			<key>Title</key>
+			<string>Frame rate cap</string>
+			<key>Titles</key>
+			<array>
+				<string>Game's refresh rate</string>
+				<string>60 fps</string>
+				<string>40 fps</string>
+				<string>30 fps</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>60</integer>
+				<integer>40</integer>
+				<integer>30</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>dyn_res</string>
+			<key>Title</key>
+			<string>Dynamic resolution</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>ray_tracing</string>
+			<key>Title</key>
+			<string>Ray tracing (needs more memory)</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>"Always report a controller" lets a controller connected or reconnected while the game runs work straight away (the game otherwise stops looking for one). Without a controller the game may show controller button prompts; touch controls work either way. Takes effect the next time the game is opened.</string>
+			<key>Title</key>
+			<string>Controller</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>pad_keep_gyro</string>
+			<key>Title</key>
+			<string>Keep GYRO and SENS with a controller</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>pad_report_always</string>
+			<key>Title</key>
+			<string>Always report a controller</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>Shows memory used by the game and what is left before iOS closes it. Takes effect the next time the game is opened.</string>
+			<key>Title</key>
+			<string>Debugging</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>show_memory</string>
+			<key>Title</key>
+			<string>Show memory usage</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>For finding rendering bugs: runs the game on Metal 3 (a little slower) so holding the MEM button saves every render pass of the next frame as pictures in the app's Documents/dump folder. Frame number stamp: a row of small squares at the bottom of the picture that numbers each frame, for screen recordings of frame glitches. CPU sampler: logs where the game's threads spend their time, for finding wasted work; GPU timing: logs the graphics chip's time per pass; both off for playing. Leave both off for playing. Ray tracing cheap updates: moving objects in reflections are updated instead of rebuilt each frame (less heat); switch it off if reflections show broken shards. Ray tracing every other frame: moving objects in reflections are rebuilt every second frame (less heat, reflections of moving things up to 1/30 s behind). HDR present test: other ways of handing HDR frames to the screen, for comparing; Off for playing. They take effect the next time the game is opened.</string>
+			<key>Title</key>
+			<string>Debug</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>debug_metal3</string>
+			<key>Title</key>
+			<string>Metal 3 for frame dumps</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>debug_frame_stamp</string>
+			<key>Title</key>
+			<string>Frame number stamp</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>debug_cpu_sampler</string>
+			<key>Title</key>
+			<string>CPU sampler</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>debug_gpu_times</string>
+			<key>Title</key>
+			<string>GPU timing</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>rt_refit</string>
+			<key>Title</key>
+			<string>Ray tracing cheap updates</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>rt_skip</string>
+			<key>Title</key>
+			<string>Ray tracing every other frame</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Key</key>
+			<string>debug_present_test</string>
+			<key>Title</key>
+			<string>HDR present test</string>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Titles</key>
+			<array>
+				<string>Off (no HDR metadata)</string>
+				<string>1: frame rate held by the game</string>
+				<string>2: three drawables</string>
+				<string>3: no HDR metadata (same as Off now)</string>
+				<string>4: HDR metadata (as before)</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+				<integer>4</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>The next launch starts the game once to collect its shaders into the app's spirv folder, then closes. For a new build of the game's shaders on the Mac (ios/BUILDING.md).</string>
+			<key>Title</key>
+			<string>Shaders</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>recapture_shaders</string>
+			<key>Title</key>
+			<string>Collect shaders again</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+	</array>
+	<key>StringsTable</key>
+	<string>Root</string>
+</dict>
+</plist>

@@ -1,0 +1,21 @@
+# GOG addresses (exe SHA-256 16eab3f4827d...20) for the not-functions list of yoshisuga's Mac port,
+# https://github.com/yoshisuga/IndianaJones-TGC-Recomp (commit de9b3aa, Steam build 23432849), reused with the author's
+# permission. Only the addresses differ from that file. Matched by disassembly; not yet run.
+#
+# Addresses the translator's scans take for function starts that are not (framework NOT_FUNCTIONS, --not-functions).
+# F_1406578f0 is a leaf function (no .pdata) with a six-case switch. Junk decoded from 140657948 (a mid-instruction
+# start, dropped) found jumps to these two; as starts they cut F_1406578f0 off after its first case, and the game
+# stopped at the third ("call to untranslated code 0x140657cda").
+140657934   # the shared "return the cached value" tail of the cases
+14065793f   # case 0's slow path
+# The same mistake in three more leaf functions with a switch. F_141137880 (13 cases: a vector of a struct by number) lost
+# all after its third case; an iPhone Air stopped there in a level ("call to untranslated code 0x141137957").
+1411378d5   # the return of the third case
+# F_140657a60, six cases: the shared end of the first
+140657ab8
+# F_1421356f0, three cases: the first one's branch, which the second jumps to
+142135724
+# (found from the same junk, the bytes of the table before it, or its own shared end)
+142135738
+14213573c
+142135747

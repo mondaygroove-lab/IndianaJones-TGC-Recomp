@@ -1,16 +1,34 @@
-# built from your own copy of the game: never commit these
-build/
-build-*/
-export/
-gen*/
-orig.exe
-orig_*.dll
-orig.bin
-.venv/
-compile_commands.json
-# local only: the framework is a link to a checkout of it; editor and system files
-/framework
+# Whitelist: ignore everything, then allow only this project's own code.
+# Never commit gen*/ (code generated from the game), orig.exe / orig_*.dll (links to your game files),
+# build output or game data.
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/LICENSE
+!/THIRD_PARTY_NOTICES
+!/patches.txt
+!/not_functions.txt
+!/Makefile
+!/framework
+!/src/
+!/scripts/
+!/setup/
+!/docs/
+!/tools/
+!/.github/
+!/ios/
+!/unused/
+!/modules.mk
+!/recomp.json
+!/native.txt
+!/patches_gog.txt
+!/not_functions_gog.txt
 .DS_Store
-.cache/
-.vscode/
 __pycache__/
+ios/build/
+ios/spirv/
+ios/shaders-late/
+ios/app/*.xcodeproj/
+# your own app icon artwork (ios/app/Assets.xcassets/AppIcon.appiconset/Contents.json names it)
+ios/app/Assets.xcassets/AppIcon.appiconset/AppIcon.png

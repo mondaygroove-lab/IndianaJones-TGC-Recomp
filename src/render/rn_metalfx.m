@@ -232,10 +232,12 @@ void *rn_mfx_gen_encode(void *cb, RnMfxGen *g, const RnMfxGenFrame *in, void *li
         fi.fieldOfView = in->fov_degrees; fi.aspectRatio = in->aspect;
         fi.depthReversed = in->depth_reversed;
         fi.shouldResetHistory = reset;
+#if defined(__MAC_27_0) && !TARGET_OS_IPHONE   // (an older SDK does not have the properties)
         if (@available(macOS 27.0, *)) {
             fi.contentWidth = in->content_w && in->content_w <= iw ? in->content_w : iw;
             fi.contentHeight = in->content_h && in->content_h <= ih ? in->content_h : ih;
         }
+#endif
         rn_order_settle(cb);
         fi.fence = (__bridge id<MTLFence>)rn_order_fence_obj();
         [(id<MTL4FXFrameInterpolator>)fi encodeToCommandBuffer:(__bridge id<MTL4CommandBuffer>)rn_cb_mtl4(cb)];

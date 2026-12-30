@@ -67,6 +67,9 @@ static void *capture_watch(void *arg) {
             RN_LOG("capture: %u shaders in %.0f s (%llu frames, ray tracing pipeline %s)%s\n", (unsigned)capture_n, all,
                    (unsigned long long)rn_capture_presents, rn_capture_rt ? "seen" : rn_rt_enabled() ? "not seen" : "not offered on this GPU",
                    ready ? "" : ": gave up waiting");
+#if TARGET_OS_IPHONE
+            { extern void rn_ios_capture_done(unsigned, bool); rn_ios_capture_done(capture_n, ready); }
+#endif
             _exit(ready ? 0 : 3);
         }
     }

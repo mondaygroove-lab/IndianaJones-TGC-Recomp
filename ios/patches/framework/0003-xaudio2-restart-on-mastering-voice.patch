@@ -1,0 +1,16 @@
+--- xaudio2.c
++++ xaudio2.c
+@@ -787,8 +787,12 @@
+     uint32_t ch = (uint32_t)A2 ? (uint32_t)A2 : 2, rate = (uint32_t)A3 ? (uint32_t)A3 : 48000;
+     Voice *v = new_voice(e, V_MASTER, ch, rate, (uint32_t)AN(4));
+     e->master = v;
++    // iOS fix (from the DOOM iOS port): the game can stop the engine, reset its audio device and create a new mastering voice
++    // without calling StartEngine again. On Windows the new device runs the engine; here it stayed stopped and everything
++    // played through XAudio2 afterwards was silent (in-game videos).
++    pthread_mutex_lock(&xmu); int was = e->running; e->running = 1; pthread_mutex_unlock(&xmu);
+     wr64(A1, G(v));
+-    rt_log("[xaudio2] mastering voice: %u ch, %u Hz\n", ch, rate);
++    rt_log("[xaudio2] mastering voice: %u ch, %u Hz%s\n", ch, rate, was ? "" : " (engine was stopped: running again)");
+     RET(S_OK);
+ }
+ static void e_StartEngine(CPU *c) { pthread_mutex_lock(&xmu); THIS_E->running = 1; pthread_mutex_unlock(&xmu); RET(S_OK); }

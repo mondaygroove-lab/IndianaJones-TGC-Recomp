@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert the game's shaders to Metal (build time; no Vulkan runs).
 
-shaders.py SPIRV_DIR OUT_DIR [--spirv-cross PATH] [-j N]
+shaders.py SPIRV_DIR OUT_DIR [--spirv-cross PATH] [-j N] [--ios]
 
 SPIRV_DIR holds <hash>.spv files (the engine's stage blobs, captured by the renderer with RT_RN_SHADER_DUMP=1:
 src/render/rn_shader.m). Each becomes MSL (SPIRV-Cross, language version 3.x, tier-2 argument buffers, entry point s_<hash>)
@@ -53,6 +53,11 @@ if source: args.remove('--source')
 # --one <spv>: a single shader into OUT_DIR/<hash>.metal (in its namespace, as a --source batch holds it) and
 # OUT_DIR/<hash>.manifest. The app runs this for a shader its library does not have (src/render/rn_pipeline.m).
 one = opt('--one', None)
+# --ios: the metallib is for an iPhone (Makefile, PLATFORM=ios): the same compiler with the iPhone SDK
+ios = '--ios' in args
+if ios: args.remove('--ios')
+XCRUN = ['xcrun', '-sdk', 'iphoneos'] if ios else ['xcrun']
+MIN_OS = '-mios-version-min=26.0' if ios else '-mmacosx-version-min=15.0'
 if one: src, out = None, args[0]
 else: src, out = args[0], args[1]
 rt_mods = {}
@@ -619,7 +624,7 @@ def convert(path):
                     ('separate_samplers', 's'), ('images', 'w'), ('acceleration_structures', 'b')):
         for v in refl.get(k, []):
             m = re.search(r'(\d+)$', v['name'])
-            if m: var[m.group(1)] = (v['set'], v['binding'], kind)
+            var[m.group(1) if m else v['name']] = (v['set'], v['binding'], kind)   # (a variable with a name of its own: ImGui's)
     lines = ['S %s %s' % (h, stage)]
     if raw: lines.append('X ' + h)
     if mm_count: lines.append('M ' + h)
@@ -634,6 +639,9 @@ def convert(path):
                 if cm.group(1) in var: lines.append('F %s %d %d %d 1 c' % (h, var[cm.group(1)][0], var[cm.group(1)][1], off))
                 off += 8; continue
             fm = re.search(r'\bm_(\d+)(Smplr)?(?:\s*\[(\d+)\])?\s*\[\[id\((\d+)\)\]\]', fl)
+            if not fm:   # a name of its own, kept by SPIRV-Cross
+                nm = re.search(r'\b(\w+?)(Smplr)?()\s*\[\[id\((\d+)\)\]\]', fl)
+                if nm and nm.group(1) in var: fm = nm
             if not fm:
                 if '[[id(' in fl: print('  unparsed argument buffer field:', h, fl.strip(), file=sys.stderr)
                 continue
@@ -683,7 +691,7 @@ def compile_air(h):
     if os.path.exists(a) and os.path.getmtime(a) >= os.path.getmtime(m): return h, None
     # SHADER_LINES=1: line tables, so Metal's shader validation (MTL_SHADER_VALIDATION=1) names the source line of a bad access
     dbg = ['-gline-tables-only'] if os.environ.get('SHADER_LINES') else []
-    r = subprocess.run(['xcrun', 'metal', '-std=metal3.1', '-mmacosx-version-min=15.0', '-O2', *MATH, '-w'] + dbg + ['-c', m, '-o', a], capture_output=True, text=True)
+    r = subprocess.run(XCRUN + ['metal', '-std=metal3.1', MIN_OS, '-O2', *MATH, '-w'] + dbg + ['-c', m, '-o', a], capture_output=True, text=True)
     return h, (r.stderr.strip()[:300] if r.returncode else None)
 
 if one:
@@ -714,7 +722,7 @@ if rt_mods:
     rt_air = os.path.join(out, 'air', 'rt.air')
     if source: rt_air = None; print('rt.metal: %d ray tracing modules (source)' % len(mods))
     else:
-        r = subprocess.run(['xcrun', 'metal', '-std=metal3.1', '-mmacosx-version-min=15.0', '-O2', *MATH, '-w', '-c', os.path.join(out, 'rt.metal'), '-o', rt_air],
+        r = subprocess.run(XCRUN + ['metal', '-std=metal3.1', MIN_OS, '-O2', *MATH, '-w', '-c', os.path.join(out, 'rt.metal'), '-o', rt_air],
                            capture_output=True, text=True)
         if r.returncode:
             print('rt.metal: ' + r.stderr.strip()[:3000]); rt_air = None
@@ -753,7 +761,7 @@ airs = [os.path.join(out, 'air', h + '.air') for h in ok if h not in bad] + ([rt
 lib = os.path.join(out, 'doom.metallib')
 # metallib takes the list through a response file (thousands of shaders); quoted, as paths may have spaces
 rsp = os.path.join(out, 'air.rsp'); open(rsp, 'w').write('\n'.join('"%s"' % a for a in airs))
-subprocess.run(['xcrun', 'metallib', '@' + rsp, '-o', lib], check=True)
+subprocess.run(XCRUN + ['metallib', '@' + rsp, '-o', lib], check=True)
 open(os.path.join(out, 'manifest.txt'), 'w').write('\n'.join(manifest) + '\n')
 write_failed()
 print('%d shaders -> %s (%d failed)' % (len(airs), lib, len(failed)))

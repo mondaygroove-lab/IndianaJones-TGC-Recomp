@@ -162,7 +162,7 @@ static void stage_note(id<MTLBuffer> s, uint64_t off, uint64_t size, uint64_t ds
           (unsigned long long)by_mode[0], (unsigned long long)by_mode[1], (unsigned long long)by_mode[2], (unsigned long long)by_mode[3], (unsigned long long)skipped_big); }
     if (s.storageMode != MTLStorageModeShared || size > (1u << 20) || stage_ck_bytes > (16u << 20)) return;
     if (nstage_ck == stage_ck_cap) { stage_ck_cap = stage_ck_cap ? stage_ck_cap * 2 : 256; stage_ck = realloc(stage_ck, stage_ck_cap * sizeof *stage_ck); }
-    const uint8_t *p = (const uint8_t *)s.contents + off;
+    const uint8_t *p = ((const uint8_t *)rn_contents(s)) + off;
     stage_ck[nstage_ck++] = (StageCk){p, size, fnv(p, size), dst_gpu}; stage_ck_bytes += size;
 }
 static void stage_watch(void *cb) {
@@ -193,7 +193,7 @@ static void copy_buffer(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, uint64
     wait_for_ranges(blit, ranges, (RnRange){from, from + size}, (RnRange){to, to + size});
     [blit copyFromBuffer:s sourceOffset:sb + so toBuffer:d destinationOffset:db + dof size:size];
     stage_note(s, sb + so, size, to);
-    { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? (const uint8_t *)s.contents + sb + so : NULL, size, (__bridge void *)d, db + dof, s.storageMode == MTLStorageModeShared ? "a transfer copy" : "a transfer copy (GPU source)"); }
+    { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? ((const uint8_t *)rn_contents(s)) + sb + so : NULL, size, (__bridge void *)d, db + dof, s.storageMode == MTLStorageModeShared ? "a transfer copy" : "a transfer copy (GPU source)"); }
     if (((RnBuffer *)PTR(dst))->sparse) sparse_write((__bridge void *)d, db + dof, size);
 }
 
@@ -335,7 +335,19 @@ void rn_zero_texture(void *tex) {
             zero = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:zero_len options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
             rn_resident((__bridge void *)zero, true); rn_resident_commit();
         }
+#if TARGET_OS_IPHONE
+        // The engine makes thousands of images in its first half second, faster than the GPU clears them: each command
+        // buffer waiting holds an allocator of its own, over 2000 of them and 1 GB, at the moment the phone has the
+        // least to spare. At most ZERO_MOST wait. (A second without an answer: on without one.)
+        enum { ZERO_MOST = 32 };
+        static dispatch_semaphore_t room; if (!room) room = dispatch_semaphore_create(ZERO_MOST);   // (mu held)
+        bool counted = !dispatch_semaphore_wait(room, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+        if (!counted) { static int said; if (said++ < 4) RN_LOG("zeroing: the GPU cleared none of %d images in a second\n", ZERO_MOST); }
+#endif
         void *cb = rn_cb_new();
+#if TARGET_OS_IPHONE
+        if (counted) { dispatch_semaphore_t s = room; rn_cb_done(cb, ^(double start, double end, NSError *error) { dispatch_semaphore_signal(s); }); }
+#endif
         id<MTLBlitCommandEncoder> b = (__bridge_transfer id<MTLBlitCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
         rn_order_begin((__bridge void *)b, RN_ENC_BLIT);
         static __unsafe_unretained id<MTLBuffer> filled;   // a new zero buffer is filled first (a barrier before the copies)

@@ -13,6 +13,7 @@
 //   deferred operations       everything completes at once (VK_SUCCESS, the engine's synchronous path)
 #import <Metal/Metal.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "rn.h"
@@ -24,6 +25,12 @@
 
 #define RT_MAGIC 0x52545049u   // 'RTPI': group handle word 0
 static void rt_kernel_start(void);
+// No rays: on a phone until the RAYS button is on and its kernel is there (rn_rays_tick). Then no bottom level structure is
+// built: they were 100 MB and more in a level's first second, for rays nobody traces, and a frame of an iPhone Air took
+// 60 ms of GPU time with them traced (29 ms without). The top levels still are, with every instance
+// hidden, because some fragment shaders look through one themselves, and need a real one.
+static _Atomic bool rt_none = TARGET_OS_IPHONE;
+static _Atomic bool rt_skipped;   // a build was left out: turning rays on has to make the game ask for it again
 
 // ---------------- buffer device addresses ----------------
 // A buffer's device address is its MTLBuffer's gpuAddress (+ the VkBuffer's offset in a shared allocation). Every
@@ -81,7 +88,7 @@ const void *rn_bda_peek(uint64_t a, uint64_t *left) {
     pthread_rwlock_rdlock(&bda_mu);
     for (uint32_t i = 0; i < nbda && !r; i++) if (a >= bda[i].base && a < bda[i].end) {
         id<MTLBuffer> __unsafe_unretained m = (__bridge id<MTLBuffer>)bda[i].mtl;
-        if (m.storageMode == MTLStorageModeShared) { r = (const uint8_t *)m.contents + (a - bda[i].base); *left = bda[i].end - a; }
+        if (m.storageMode == MTLStorageModeShared) { r = (const uint8_t *)rn_contents(m) + (a - bda[i].base); *left = bda[i].end - a; }
     }
     pthread_rwlock_unlock(&bda_mu);
     return r;
@@ -124,7 +131,7 @@ typedef struct RnRtPipeline {
 } RnRtPipeline;
 
 // vkCreateRayTracingPipelinesKHR(device, deferredOp, cache, count, infos, alloc, pipelines)
-void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR) {
     { extern _Atomic int rn_capture_rt; rn_capture_rt = 1; }
     uint32_t n = (uint32_t)A3;
     const VkRayTracingPipelineCreateInfoKHR *ci = PTR(AN(4));
@@ -204,23 +211,78 @@ typedef struct RtSlot {
     void *build_desc;                       // the buffer the next build reads (inst or one of desc)
     uint32_t gen;                           // counts the builds and copies into the slot (compaction: is it still that one?)
     bool upd;                               // built to be updated: never compacted
+    bool hid;                               // a TLAS last built with rays off: it names no structure but the empty one
     uint8_t cstate;                         // compaction: 0 not looked at, 1 its size is being measured, 2 compacted, 3 left as is
 } RtSlot;
 typedef struct RnAccel { uint32_t type; uint64_t size, va; RtSlot *slot; } RnAccel;   // a VkAccelerationStructureKHR
 typedef struct { uint64_t va, rid; } AsRef;                      // a table entry (the conversion kernel's)
 typedef struct { void *cb; RtSlot *slot; uint64_t rid; } Pend;   // a build encoded in cb, not committed yet
-typedef struct { void *cb; void *buf; uint32_t cap; } CbTab;     // cb's table buffer: {count, pad[3], AsRef[cap]}
+typedef struct { void *cb; void *buf; uint32_t cap; bool hide; } CbTab;     // cb's table buffer: {count, pad[3], AsRef[cap]}
+typedef struct { void *buf; uint32_t cap; uint64_t mark; } FreeTab;   // one for reuse, once rn_cb_gone(mark)
 
 #define NSLOT 4096
 static pthread_mutex_t rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots, the pending builds, the table buffers
 static RtSlot *slot_map[NSLOT]; static uint32_t nslot, nlisted;
 static Pend *pend; static uint32_t npend, cpend;
 static CbTab *ctab; static uint32_t nctab, cctab;
+static FreeTab free_tab[64]; static uint32_t nfree_tab;
 static int64_t as_bytes, scratch_bytes;
 static uint64_t builds, tlas_builds, refits, regrown;
 
 static id<MTLDevice> dev(void) { return RN_OBJ(id<MTLDevice>, rn_gpu.mtl); }
 static uint64_t rt_empty_rid;   // the empty structure instances of no structure get
+// Lean (rn_mtl.m; from DOOM Eternal's iPhone port): structures come from heaps of our own, in two kinds. A level's start
+// builds all its static meshes at once, and a second later compaction copies each into a smaller one: made one by one
+// from the device, the memory those builds had stayed held (in holes the smaller ones could not fill), and Eternal grew by
+// 600 MB until iOS closed it. So a build that will be compacted goes to a young heap, and everything that stays
+// (compacted copies, structures that are updated, top levels) to an old one; a young heap whose structures have all been
+// copied out is empty and given back. Ones over 8 MB, and any that fit no heap, come from the device.
+#define AS_HEAP_SIZE (32ull << 20)   // (smaller: fewer of its holes left when a few structures in it stay)
+#define AS_HEAP_MAX 40
+typedef struct { void *h[AS_HEAP_MAX]; uint32_t n; } AsHeaps;
+static AsHeaps as_old, as_young; static uint32_t as_given_back;
+static bool as_in_heap(void *mtl) { return mtl && RN_OBJ(id<MTLAccelerationStructure>, mtl).heap != nil; }
+static bool as_is_young(id<MTLAccelerationStructure> m) {
+    id<MTLHeap> h = m.heap; if (!h) return false;
+    for (uint32_t i = 0; i < as_young.n; i++) if (RN_OBJ(id<MTLHeap>, as_young.h[i]) == h) return true;
+    return false;
+}
+// (rt_mu held)
+static id<MTLAccelerationStructure> as_new_in(AsHeaps *hs, uint64_t size, const char *kind) {
+    MTLSizeAndAlign sa = [dev() heapAccelerationStructureSizeAndAlignWithSize:size];
+    for (uint32_t i = 0; i <= hs->n && i < AS_HEAP_MAX; i++) {
+        if (i == hs->n) {
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.type = MTLHeapTypeAutomatic; hd.storageMode = MTLStorageModePrivate;
+            hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;   // (Metal 4 tracks nothing: rn_mtl.h)
+            hd.size = AS_HEAP_SIZE;
+            id<MTLHeap> h = [dev() newHeapWithDescriptor:hd];
+            if (!h) return nil;
+            hs->h[hs->n++] = RN_RETAIN(h);
+            rn_resident(hs->h[hs->n - 1], true);
+            static int said; if (said++ < 40) RN_LOG("rt: %s structure heap %u made (%llu MB each)\n", kind, hs->n, (unsigned long long)(AS_HEAP_SIZE >> 20));
+        }
+        id<MTLHeap> h = RN_OBJ(id<MTLHeap>, hs->h[i]);
+        if ([h maxAvailableSizeWithAlignment:sa.align] < sa.size) continue;
+        id<MTLAccelerationStructure> m = [h newAccelerationStructureWithSize:size];
+        if (m) return m;
+    }
+    return nil;
+}
+static id<MTLAccelerationStructure> as_new(uint64_t size, bool young) {
+    id<MTLAccelerationStructure> m = nil;
+    if (rn_lean() && size <= (8ull << 20)) m = as_new_in(young ? &as_young : &as_old, size, young ? "young" : "old");
+    return m ? m : [dev() newAccelerationStructureWithSize:size];
+}
+// (rt_mu held) heaps left empty are given back (after work in flight, as any release)
+static void as_heaps_trim(AsHeaps *hs) {
+    for (uint32_t i = 0; i < hs->n;) {
+        if (hs->n > 1 && RN_OBJ(id<MTLHeap>, hs->h[i]).usedSize == 0) { rn_defer_retire(hs->h[i]); hs->h[i] = hs->h[--hs->n]; as_given_back++; }
+        else i++;
+    }
+}
+void rn_rt_trim(void) { pthread_mutex_lock(&rt_mu); as_heaps_trim(&as_young); as_heaps_trim(&as_old); pthread_mutex_unlock(&rt_mu); }
+static void as_resident(void *mtl) { if (!as_in_heap(mtl)) rn_resident(mtl, true); }   // (a heap's are, with the heap)
 static uint64_t rid_of(void *mtl) { return mtl ? RN_OBJ(id<MTLAccelerationStructure>, mtl).gpuResourceID._impl : 0; }
 static uint32_t slot_hash(uint64_t va) { return (uint32_t)((va * 0x9E3779B97F4A7C15ull) >> 52) & (NSLOT - 1); }
 
@@ -236,13 +298,14 @@ static RtSlot *slot_at(uint64_t va) {
 // (rt_mu held) the slot's structure holds at least size bytes. A larger one replaces it: nothing built in it yet, and
 // the one the table lists stays alive until the new one's build is committed. Work in flight may still use whatever
 // goes (Metal 4 command buffers don't retain): out of residency and released later.
-static bool slot_reserve(RtSlot *s, uint64_t size, bool fit) {
+// young: it will be compacted, so its memory is wanted back soon (as_new)
+static bool slot_reserve(RtSlot *s, uint64_t size, bool fit, bool young) {
     if (!size) size = 256;
     uint64_t has = s->mtl ? RN_OBJ(id<MTLAccelerationStructure>, s->mtl).size : 0;
     // (fit: one much larger than asked for goes too. The engine builds its static meshes at a few addresses and copies
     // them out: what the largest build there left was the size of every copy, 13.5 MB for builds of 100 KB.)
     if (has >= size && !(fit && has > 2 * size && has - size > 262144)) return true;
-    id<MTLAccelerationStructure> m = [dev() newAccelerationStructureWithSize:size];
+    id<MTLAccelerationStructure> m = as_new(size, young && size > 16384);
     if (!m) return false;
     if (s->mtl) {
         regrown++;
@@ -252,7 +315,7 @@ static bool slot_reserve(RtSlot *s, uint64_t size, bool fit) {
     }
     s->mtl = RN_RETAIN(m); s->built = false; s->shape = 0;
     as_bytes += (int64_t)m.size;
-    rn_resident(s->mtl, true);
+    as_resident(s->mtl);
     return true;
 }
 // (rt_mu held) the last handle on it is gone
@@ -285,13 +348,16 @@ static void rt_cb_hook(void *cb, bool committed) {
     for (uint32_t i = 0; i < nctab;) {
         if (ctab[i].cb != cb) { i++; continue; }
         if (committed) {
-            uint8_t *p = RN_OBJ(id<MTLBuffer>, ctab[i].buf).contents; AsRef *r = (AsRef *)(p + 16); uint32_t n = 0;
+            uint8_t *p = rn_contents(RN_OBJ(id<MTLBuffer>, ctab[i].buf)); AsRef *r = (AsRef *)(p + 16); uint32_t n = 0;
             for (uint32_t h = 0; h < NSLOT; h++) for (RtSlot *s = slot_map[h]; s; s = s->next)
-                if (s->listed && n < ctab[i].cap) r[n++] = (AsRef){s->va, s->listed};
+                if (s->listed && !ctab[i].hide && n < ctab[i].cap) r[n++] = (AsRef){s->va, s->listed};
             qsort(r, n, sizeof *r, by_va);
             *(uint32_t *)p = n;
         }
-        rn_defer_retire(ctab[i].buf);
+        // Lean: kept for a later command buffer, not made anew for each (Eternal had 771 MB of them after three minutes).
+        // The mark is of now: cb's work may go on in Metal command buffers after cb, which exist already (rn_cmd_split)
+        if (rn_lean() && committed && nfree_tab < 64) free_tab[nfree_tab++] = (FreeTab){ctab[i].buf, ctab[i].cap, rn_cb_mark()};
+        else rn_defer_retire(ctab[i].buf);
         ctab[i] = ctab[--nctab];
     }
     for (uint32_t i = 0; i < npend;) {
@@ -308,21 +374,30 @@ static void rt_cb_hook(void *cb, bool committed) {
 }
 // the table buffer of cb's TLAS conversions (filled when cb is committed), and the builds encoded in cb so far
 // (sorted by address; the caller frees them)
-static id<MTLBuffer> cb_table(void *cb, AsRef **own, uint32_t *nown) {
+static id<MTLBuffer> cb_table(void *cb, AsRef **own, uint32_t *nown, bool *hide) {   // hide: rays are off, no structure is named
     pthread_mutex_lock(&rt_mu);
     rn_cb_hook = rt_cb_hook;
-    void *b = NULL;
-    for (uint32_t i = 0; i < nctab; i++) if (ctab[i].cb == cb) b = ctab[i].buf;
+    void *b = NULL; *hide = rt_none;
+    for (uint32_t i = 0; i < nctab; i++) if (ctab[i].cb == cb) { b = ctab[i].buf; *hide = ctab[i].hide; }
     if (!b) {
-        uint32_t cap = 2 * (nlisted + npend) + 4096;
-        b = RN_RETAIN([dev() newBufferWithLength:16 + (NSUInteger)cap * sizeof(AsRef) options:MTLResourceStorageModeShared]);
-        rn_resident(b, true);
+        uint32_t want = 2 * (nlisted + npend) + 4096, cap = 0;
+        for (uint32_t i = 0; i < nfree_tab && !b;) {
+            FreeTab t = free_tab[i];
+            if (!rn_cb_gone(t.mark)) { i++; continue; }
+            free_tab[i] = free_tab[--nfree_tab];
+            if (t.cap >= want) { b = t.buf; cap = t.cap; } else rn_defer_retire(t.buf);   // (outgrown)
+        }
+        if (!b) {
+            cap = rn_lean() ? want + want / 2 : want;
+            b = RN_RETAIN([dev() newBufferWithLength:16 + (NSUInteger)cap * sizeof(AsRef) options:MTLResourceStorageModeShared]);
+            rn_resident(b, true);
+        }
         if (nctab == cctab) { cctab = cctab ? cctab * 2 : 16; ctab = realloc(ctab, cctab * sizeof *ctab); }
-        ctab[nctab++] = (CbTab){cb, b, cap};
+        ctab[nctab++] = (CbTab){cb, b, cap, *hide};
     }
-    uint32_t n = 0; for (uint32_t i = 0; i < npend; i++) n += pend[i].cb == cb;
+    uint32_t n = 0; for (uint32_t i = 0; i < npend && !*hide; i++) n += pend[i].cb == cb;
     AsRef *r = calloc(n ? n : 1, sizeof *r); uint32_t k = 0;
-    for (uint32_t i = 0; i < npend; i++) if (pend[i].cb == cb) r[k++] = (AsRef){pend[i].slot->va, pend[i].rid};
+    for (uint32_t i = 0; i < npend && k < n; i++) if (pend[i].cb == cb) r[k++] = (AsRef){pend[i].slot->va, pend[i].rid};
     qsort(r, n, sizeof *r, by_va);
     *own = r; *nown = n;
     pthread_mutex_unlock(&rt_mu);
@@ -330,7 +405,7 @@ static id<MTLBuffer> cb_table(void *cb, AsRef **own, uint32_t *nown) {
 }
 
 // vkCreateAccelerationStructureKHR(device, ci, alloc, *as)
-void I_vulkan_1_dll_vkCreateAccelerationStructureKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateAccelerationStructureKHR) {
     const VkAccelerationStructureCreateInfoKHR *ci = PTR(A1);
     RnBuffer *b = (RnBuffer *)(uintptr_t)ci->buffer;
     RnAccel *a = calloc(1, sizeof *a);
@@ -342,14 +417,14 @@ void I_vulkan_1_dll_vkCreateAccelerationStructureKHR(CPU *c) {
     // A handle at an address gets its structure from its first build, of the size that needs: the engine's handles are
     // for its worst case (5.4 and 13.5 MB ones held builds of a few hundred KB, 600 MB of nothing in all). One on no
     // buffer is named by its structure, so it has one from the start.
-    bool ok = s->mtl || a->va || slot_reserve(s, ci->size, false);
+    bool ok = s->mtl || a->va || slot_reserve(s, ci->size, false, false);
     if (ok) { s->handles++; a->slot = s; } else if (!s->handles) slot_free(s);
     pthread_mutex_unlock(&rt_mu);
     if (!ok) { free(a); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
     *(uint64_t *)PTR(A3) = RN_TOKEN(a);
     RET(VK_SUCCESS);
 }
-void I_vulkan_1_dll_vkDestroyAccelerationStructureKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkDestroyAccelerationStructureKHR) {
     RnAccel *a = PTR(A1); if (!a) return;
     pthread_mutex_lock(&rt_mu);
     if (a->slot && !--a->slot->handles) slot_free(a->slot);
@@ -526,14 +601,16 @@ static uint64_t rt_shape(const VkAccelerationStructureBuildGeometryInfoKHR *bi, 
     return h;
 }
 // vkGetAccelerationStructureBuildSizesKHR(device, buildType, buildInfo, maxPrimitiveCounts, sizeInfo): Metal's own
-void I_vulkan_1_dll_vkGetAccelerationStructureBuildSizesKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkGetAccelerationStructureBuildSizesKHR) {
     const VkAccelerationStructureBuildGeometryInfoKHR *bi = PTR(A2);
     const uint32_t *counts = PTR(A3);
     VkAccelerationStructureBuildSizesInfoKHR *si = PTR(AN(4));
     MTLAccelerationStructureSizes s = [dev() accelerationStructureSizesWithDescriptor:make_desc(false, bi, counts, NULL, nil)];
     si->accelerationStructureSize = s.accelerationStructureSize ? s.accelerationStructureSize : 1024;   // (nothing in it: Metal says 0)
-    si->buildScratchSize = s.buildScratchBufferSize ? s.buildScratchBufferSize : 256;
-    si->updateScratchSize = s.refitScratchBufferSize ? s.refitScratchBufferSize : 256;
+    // The engine's scratch is never used (each slot has a buffer of ours, the size Metal asks). Lean: it is told 256
+    // bytes, so it does not set memory aside for nothing
+    si->buildScratchSize = !rn_lean() && s.buildScratchBufferSize ? s.buildScratchBufferSize : 256;
+    si->updateScratchSize = !rn_lean() && s.refitScratchBufferSize ? s.refitScratchBufferSize : 256;
 }
 
 // ---------------- builds ----------------
@@ -662,13 +739,14 @@ static bool compact_step(AsEnc e, void *cb) {
         if (!s || s->gen != r.gen || s->cstate != 1 || !s->mtl || rid_of(s->mtl) != r.rid || s->listed != r.rid) continue;
         id<MTLAccelerationStructure> old = RN_OBJ(id<MTLAccelerationStructure>, s->mtl);
         s->cstate = 3;
-        if (!r.size || ((r.size + 16383) & ~16383ull) >= old.size) continue;
-        id<MTLAccelerationStructure> m = [dev() newAccelerationStructureWithSize:r.size];
-        if (!m || m.size >= old.size) continue;
+        bool young = as_is_young(old);   // (moved out even if no smaller: its heap can then be given back)
+        if (!r.size || (((r.size + 16383) & ~16383ull) >= old.size && !young)) continue;
+        id<MTLAccelerationStructure> m = as_new(MIN(r.size, old.size), false);
+        if (!m || (m.size >= old.size && !young)) continue;
         as_bytes += (int64_t)m.size - (int64_t)old.size; compact_saved += (int64_t)old.size - (int64_t)m.size; compacted++;
         if (s->prev) rn_defer_retire(s->prev);
         s->prev = s->mtl;   // (the table lists it until this command buffer is committed)
-        s->mtl = RN_RETAIN(m); rn_resident(s->mtl, true);
+        s->mtl = RN_RETAIN(m); as_resident(s->mtl);
         s->shape = 0; s->cstate = 2;   // (never a refit's source)
         slot_built(s, cb);
         c_old[nc] = old; c_new[nc++] = m;
@@ -681,7 +759,7 @@ static bool compact_step(AsEnc e, void *cb) {
         RtSlot *s = slot_find(q.va);
         if (!s || s->gen != q.gen || s->cstate || !s->mtl || !s->built || s->upd || s->listed != rid_of(s->mtl)) continue;
         id<MTLAccelerationStructure> a = RN_OBJ(id<MTLAccelerationStructure>, s->mtl);
-        if (a.size <= 16384) { s->cstate = 3; continue; }   // (a page: nothing to win)
+        if (a.size <= 16384 && !as_is_young(a)) { s->cstate = 3; continue; }   // (a page: nothing to win)
         if (!ms) ms = malloc(N * sizeof *ms);
         s->cstate = 1;
         ms[nm] = (CRes){s->va, s->listed, 0, s->gen}; m_as[nm++] = a;
@@ -696,12 +774,12 @@ static bool compact_step(AsEnc e, void *cb) {
     }
     if (nm) {
         id<MTLBuffer> b = RN_OBJ(id<MTLBuffer>, bp);
-        memset(b.contents, 0, nm * 8);
+        memset(rn_contents(b), 0, nm * 8);
         for (uint32_t i = 0; i < nm; i++) {
             [e.e4 writeCompactedAccelerationStructureSize:m_as[i] toBuffer:MTL4BufferRangeMake(b.gpuAddress + 8 * i, 8)];
         }
         rn_cb_done(cb, ^(double t0, double t1, NSError *err) {
-            const uint64_t *v = RN_OBJ(id<MTLBuffer>, bp).contents;
+            const uint64_t *v = rn_contents(RN_OBJ(id<MTLBuffer>, bp));
             pthread_mutex_lock(&rt_mu);
             for (uint32_t i = 0; i < nm && !err; i++) {
                 if (ncres == ccres) { ccres = ccres ? ccres * 2 : 1024; cres = realloc(cres, ccres * sizeof *cres); }
@@ -779,6 +857,12 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
         static int said; if (n && said++ < 5) RN_LOG("rt: %u builds skipped: %s\n", n, !cmd ? "no command buffer" : "its command buffer has no Metal one");
         return;
     }
+    bool none = rt_none;   // (one answer for the whole call: the button may change it meanwhile)
+    if (none) {
+        bool top = false;
+        for (uint32_t i = 0; i < n; i++) top |= bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        if (!top) { rt_skipped = true; return; }
+    }
     rn_trail(cmd, "(acceleration structure build)");
     rn_enc_end(cmd);
     void *cb = cmd->mtl, *key = cmd->key ? cmd->key : cmd->mtl;   // encoded into; what the builds are filed under (cmd's first: rn_frame.m)
@@ -822,7 +906,8 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
             rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, inst_stat(), 0, 5);
             rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &empty, 8, 6);
         }
-        AsRef *own; uint32_t nown; id<MTLBuffer> refs = cb_table(key, &own, &nown);
+        AsRef *own; uint32_t nown; bool hide; id<MTLBuffer> refs = cb_table(key, &own, &nown, &hide);
+        D->hid = hide;
         uint8_t *cpu; uint64_t gpu = rn_ring_gpu((nown ? nown : 1) * (uint32_t)sizeof(AsRef), &cpu);
         memcpy(cpu, own, (nown ? nown : 1) * sizeof(AsRef)); free(own);
         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
@@ -858,6 +943,7 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
         RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure, *sh = (RnAccel *)(uintptr_t)bi[i].srcAccelerationStructure;
         if (!dh || !dh->slot) continue;
         bool top = bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        if (!top && none) { rt_skipped = true; continue; }
         pthread_mutex_lock(&rt_mu);
         RtSlot *D = dh->slot, *S = sh ? sh->slot : NULL;
         id d = top && !D->build_desc ? nil : make_desc(true, &bi[i], NULL, rr[i], top ? RN_OBJ(id<MTLBuffer>, D->build_desc) : nil);
@@ -881,7 +967,7 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
         uint64_t room = sz.accelerationStructureSize;
         bool grows = top || (bi[i].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
         if (grows && !(D->mtl && RN_OBJ(id<MTLAccelerationStructure>, D->mtl).size >= room)) room += room / 4;
-        if (!slot_reserve(D, room, true)) {
+        if (!slot_reserve(D, room, true, !grows)) {
             static int said; if (said++ < 10) RN_LOG("rt: no memory for a structure of %llu bytes (build skipped)\n", (unsigned long long)sz.accelerationStructureSize);
             pthread_mutex_unlock(&rt_mu); continue;
         }
@@ -920,11 +1006,20 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
     static uint64_t last;
     if (builds + refits - last >= 20000 || (!last && builds)) {
         last = builds + refits;
-        uint32_t *sv = inst_stat().contents;
+        uint32_t *sv = rn_contents(inst_stat());
         RN_LOG("rt: %llu builds (%llu TLAS), %llu refits; %u addresses hold a structure (%.1f MB, scratch %.1f MB, %llu regrown; %llu compacted, %.1f MB saved); instances since: %u resolved, %u of no structure\n",
                (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits, nslot, as_bytes / 1048576.0, scratch_bytes / 1048576.0,
                (unsigned long long)regrown, (unsigned long long)compacted, compact_saved / 1048576.0, sv[0], sv[1]);
         sv[0] = sv[1] = 0;
+        if (rn_lean()) {
+            uint64_t uo = 0, uy = 0;
+            pthread_mutex_lock(&rt_mu);
+            for (uint32_t i = 0; i < as_old.n; i++) uo += RN_OBJ(id<MTLHeap>, as_old.h[i]).usedSize;
+            for (uint32_t i = 0; i < as_young.n; i++) uy += RN_OBJ(id<MTLHeap>, as_young.h[i]).usedSize;
+            RN_LOG("rt: structure heaps of %llu MB: %u old (%.1f MB in use), %u young (%.1f MB in use), %u given back; %u tables kept\n",
+                   (unsigned long long)(AS_HEAP_SIZE >> 20), as_old.n, uo / 1048576.0, as_young.n, uy / 1048576.0, as_given_back, nfree_tab);
+            pthread_mutex_unlock(&rt_mu);
+        }
         // where the structures' memory is: by kind, and how much of it the last build there does not need
         uint64_t n[5] = {0}, by[5] = {0}, slack = 0;   // 0 TLAS / no address, 1 updatable, 2 compacted, 3 left as is, 4 waiting
         struct { uint64_t sz, need; uint32_t gen; int k; } big[8] = {{0}};
@@ -960,7 +1055,8 @@ void I_vulkan_1_dll_vkCmdWriteAccelerationStructuresPropertiesKHR(CPU *c) {
         RnAccel *a = (RnAccel *)(uintptr_t)as[i];
         // (the size its build needed: the slot's Metal structure may be a larger one an earlier build at the address left)
         RtSlot *s = a ? a->slot : NULL;
-        rn_query_set(pool, first + i, !s || !s->mtl ? 0 : s->need ? s->need : RN_OBJ(id<MTLAccelerationStructure>, s->mtl).size);
+        // (one not built, for want of a kernel: a small size, so that the engine makes its compacted copy a small place)
+        rn_query_set(pool, first + i, s && !s->mtl && rt_none ? 4096 : !s || !s->mtl ? 0 : s->need ? s->need : RN_OBJ(id<MTLAccelerationStructure>, s->mtl).size);
     }
     pthread_mutex_unlock(&rt_mu);
 }
@@ -973,9 +1069,9 @@ void I_vulkan_1_dll_vkCmdCopyAccelerationStructureKHR(CPU *c) {
     if (!cmd || !cmd->mtl || !sh || !dh || !sh->slot || !dh->slot || sh->slot == dh->slot) return;
     pthread_mutex_lock(&rt_mu);
     RtSlot *S = sh->slot, *D = dh->slot;
-    id<MTLAccelerationStructure> from = S->mtl && S->built ? RN_OBJ(id<MTLAccelerationStructure>, S->mtl) : nil;
+    id<MTLAccelerationStructure> from = S->mtl && S->built && !(rt_none && !S->inst) ? RN_OBJ(id<MTLAccelerationStructure>, S->mtl) : nil;
     id<MTLAccelerationStructure> to = nil;
-    if (from && slot_reserve(D, from.size, true)) {
+    if (from && slot_reserve(D, from.size, true, dh->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR && !S->upd)) {
         to = RN_OBJ(id<MTLAccelerationStructure>, D->mtl);
         D->shape = S->shape; D->need = S->need;
         slot_built(D, cmd->key ? cmd->key : cmd->mtl);
@@ -1065,6 +1161,9 @@ static id<MTLBuffer> group_table(RnRtPipeline *rp) {
 // function tables page-fault when called from a ray query kernel, so everything is in the one kernel.)
 static void *rt_pso;   // id<MTLComputePipelineState>, retained once ready (published last)
 static void rt_kernel_start(void) {
+#if TARGET_OS_IPHONE
+    return;   // (when the RAYS button is on: rays_kernel, below)
+#endif
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         id<MTLFunction> main = (__bridge_transfer id<MTLFunction>)rn_library_function("rt_main");
@@ -1086,6 +1185,243 @@ static id<MTLComputePipelineState> rt_kernel(void) {
     return (__bridge id<MTLComputePipelineState>)__atomic_load_n(&rt_pso, __ATOMIC_ACQUIRE);
 }
 
+// ---------------- the RAYS button (src/ios/touch_controls.m), while the game runs ----------------
+_Atomic int ind_rays_on, ind_rays_state;
+static uint32_t rays_clear;   // the frames left in which the images the rays wrote are cleared (rays_wipe), then its buffer goes
+#if TARGET_OS_IPHONE
+#include "../ios/rays_switch.h"
+static _Atomic int kernel_state;   // 1 ready, 2 loading, -1 there is none, 0 not asked for yet
+// A phone's compiler gives up on the whole kernel (a minute and a half of work on a Mac), and what Apple's tools compile
+// ahead knows no A20 and was mostly not taken by an A19 either. So it is made in pieces (tools/rays.py's rays.metallib): one
+// per raygen, first with no hit shader at all. Its rays write down which hit and miss shaders they came to need, and it is
+// made again with those, in the background, the one there is in use until then. (Which raygen, the shader binding table
+// says: rt_probe reads it in GPU memory. Its hit records are no guide: the game fills them in as a level goes on, tens of
+// thousands. IPA 30 read 4096 of them once, as the level started, found none, and every ray came back as if from the sky.)
+typedef struct { uint32_t raygen, bits[3], no[3]; void *pso; bool busy, one; uint32_t bad; uint64_t next; } RtPiece;   // raygen: module + 1
+    // bits: what pso has; no: what it can't be made with; one: a try with several failed, so one more at a time; bad: tries failed in a row
+typedef struct { const void *rp; uint64_t rg; uint64_t seen; RtPiece *piece; } RtTable;
+enum { NPIECE = 32, NTABLE = 512, PROBE_BYTES = 32 };   // probe_out: the tables', then the pieces' want
+static RtPiece rt_pieces[NPIECE]; static RtTable rt_tables[NTABLE]; static uint32_t nrt_piece, nrt_table;
+static pthread_mutex_t piece_mu = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLLibrary> rays_lib; static id<MTLComputePipelineState> rays_probe; static id<MTLBuffer> probe_out;
+static _Atomic int rays_pending, rays_lit; static _Atomic uint64_t rays_drawn;   // pieces being made; the last trace had its shaders; when it went to the GPU
+// The shaders a raygen came to need, kept for the next launches, which make its piece from the menu on (iOS keeps what it
+// compiled: 0.3 s then). Under the shader file's size: its modules are numbered anew with each.
+static NSString *rays_key;
+// (One at a time. Not at a low priority: beside the game an empty one took 46 s so, and the next was not done 80 s later.)
+static void piece_make(RtPiece *p, const uint32_t add[3]) {   // piece_mu held
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rays", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    uint32_t a0 = add[0], a1 = add[1], a2 = add[2];
+    p->busy = true; rays_pending++;
+    dispatch_async(q, ^{ @autoreleasepool {
+        uint64_t t0 = rn_now(); NSError *e = nil; int raygen = (int)p->raygen - 1;
+        uint32_t bits[3] = {p->bits[0] | a0, p->bits[1] | a1, p->bits[2] | a2};
+        RN_LOG("rt: piece: raygen %d: making it with %08x %08x %08x\n", raygen, bits[0], bits[1], bits[2]);
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        [v setConstantValues:bits type:MTLDataTypeUInt withRange:NSMakeRange(0, 3)]; [v setConstantValue:&raygen type:MTLDataTypeInt atIndex:3];
+        id<MTLFunction> f = [rays_lib newFunctionWithName:@"rt_piece" constantValues:v error:&e];
+        id<MTLComputePipelineState> pso = f ? [dev() newComputePipelineStateWithFunction:f error:&e] : nil;
+        #define ONES(b) (__builtin_popcount((b)[0]) + __builtin_popcount((b)[1]) + __builtin_popcount((b)[2]))
+        uint32_t add_[3] = {a0, a1, a2}; int n = ONES(bits), more = ONES(add_);
+        RN_LOG("rt: piece: raygen %d with %d hit and miss shaders (%08x %08x %08x), %d of them new, %s in %.1f s%s%s\n", raygen, n, bits[0], bits[1], bits[2], more,
+               pso ? "ready" : "failed", (rn_now() - t0) / 1e9, pso ? "" : ": ", pso ? "" : e.localizedDescription.UTF8String);
+        pthread_mutex_lock(&piece_mu);
+        p->next = rn_now() + 1000000000ull; p->busy = false;
+        if (n && (pso || !p->pso)) {   // (one that can't be made is forgotten)
+            NSMutableDictionary *had = [[NSUserDefaults.standardUserDefaults dictionaryForKey:rays_key] mutableCopy] ?: [NSMutableDictionary new];
+            had[[NSString stringWithFormat:@"%d", raygen]] = pso ? @[ @(bits[0]), @(bits[1]), @(bits[2]) ] : nil;
+            [NSUserDefaults.standardUserDefaults setObject:had forKey:rays_key];
+        }
+        if (pso) {
+            if (p->pso) rn_defer_retire(p->pso);
+            p->pso = (void *)CFBridgingRetain(pso); memcpy(p->bits, bits, 12); p->bad = 0;
+        } else {
+            p->bad++;
+            if (more > 1) p->one = true; else for (int i = 0; i < 3; i++) p->no[i] |= add_[i];
+            if (!p->pso && n) { memset(p->no, 0, sizeof p->no); piece_make(p, (uint32_t[3]){0, 0, 0}); }   // (a kept list: from the start)
+            else if (!p->pso) kernel_state = -1;   // (not even without a hit shader)
+        }
+        pthread_mutex_unlock(&piece_mu);
+        rays_pending--;
+    } });
+}
+static NSUInteger piece_want(const RtPiece *p) { return (NTABLE + (NSUInteger)(p - rt_pieces)) * PROBE_BYTES; }
+// piece_mu held: more shaders for a piece, if its rays asked for any
+static void piece_grow(RtPiece *p) {
+    if (p->busy || !p->pso || p->bad >= 4 || rn_now() < p->next) return;
+    const volatile uint32_t *w = (const volatile uint32_t *)((const uint8_t *)rn_contents(probe_out) + piece_want(p));
+    uint32_t add[3], any = 0;
+    for (int i = 0; i < 3; i++) { add[i] = w[i] & ~p->bits[i] & ~p->no[i]; if (p->one) { if (any) add[i] = 0; add[i] &= -add[i]; } any |= add[i]; }
+    if (any) piece_make(p, add);
+    else if (w[3]) { rays_lit = 1; static uint32_t said; if (w[3] & ~said) { said |= w[3]; RN_LOG("rt: rays: %s%s%s\n", w[3] & 1 ? "some hit" : "none hit", w[3] & 2 ? ", some hit nothing" : "", w[3] & 4 ? ", some hit what has no shader in the table" : ""); } }
+}
+// The kernel for a trace, nil: not yet. *probe >= 0: the table's raygen isn't known, rt_probe is to write it there in
+// probe_out. *want: where in it the trace writes what it lacks
+static id<MTLComputePipelineState> rays_piece(const void *rp, const RtCtx *c, int *probe, NSUInteger *want) {
+    id<MTLComputePipelineState> got = nil; *probe = -1; *want = 0;
+    if (kernel_state != 1) return nil;
+    pthread_mutex_lock(&piece_mu);
+    RtTable *t = NULL;
+    for (uint32_t i = 0; i < nrt_table && !t; i++) if (rt_tables[i].rp == rp && rt_tables[i].rg == c->raygen) t = &rt_tables[i];
+    if (!t && nrt_table < NTABLE) {
+        t = &rt_tables[nrt_table]; *t = (RtTable){rp, c->raygen}; *probe = (int)nrt_table++;
+        if (nrt_table == NTABLE) RN_LOG("rt: over %d shader tables: the rays of further ones are left out\n", NTABLE);
+    } else if (t && !t->piece) {
+        volatile uint32_t *o = (volatile uint32_t *)((uint8_t *)rn_contents(probe_out) + (t - rt_tables) * PROBE_BYTES);
+        if (o[4] == 1 && !t->seen) t->seen = rn_now();
+        if (t->seen && rn_now() - t->seen > 50000000) {   // (written, and long enough ago to be all there)
+            if (!o[0]) { o[4] = 0; t->seen = 0; *probe = (int)(t - rt_tables); }   // (not filled in yet: read it again)
+            else {
+                RtPiece *p = NULL;
+                for (uint32_t i = 0; i < nrt_piece && !p; i++) if (rt_pieces[i].raygen == o[0]) p = &rt_pieces[i];
+                if (!p && nrt_piece < NPIECE) { p = &rt_pieces[nrt_piece++]; *p = (RtPiece){.raygen = o[0]}; piece_make(p, (uint32_t[3]){0, 0, 0}); }
+                t->piece = p;
+            }
+        }
+    }
+    if (t && t->piece && t->piece->pso) { if (t->piece->bits[0] | t->piece->bits[1] | t->piece->bits[2]) rays_lit = 1; piece_grow(t->piece); got = (__bridge id<MTLComputePipelineState>)t->piece->pso; *want = piece_want(t->piece); }
+    pthread_mutex_unlock(&piece_mu);
+    return got;
+}
+static void rays_kernel(void) {
+    int none = 0;
+    if (!atomic_compare_exchange_strong(&kernel_state, &none, 2)) return;
+    RN_LOG("rt: ray tracing asked for (the RAYS button)\n");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        uint64_t t0 = rn_now(); NSError *e = nil; NSURL *url = [NSBundle.mainBundle URLForResource:@"rays" withExtension:@"metallib"];
+        if (!rays_lib && url) rays_lib = [dev() newLibraryWithURL:url error:&e];
+        id<MTLFunction> f = [rays_lib newFunctionWithName:@"rt_probe"];
+        if (!rays_probe && f) rays_probe = [dev() newComputePipelineStateWithFunction:f error:&e];
+        if (!probe_out) { probe_out = [dev() newBufferWithLength:(NTABLE + NPIECE) * PROBE_BYTES options:MTLResourceStorageModeShared]; if (probe_out) rn_resident((__bridge void *)probe_out, true); }
+        bool ok = rays_probe && probe_out && rn_rt_modules();
+        if (ok && !rays_key) {
+            rays_key = [NSString stringWithFormat:@"raysShaders%llu", [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil].fileSize];
+            NSDictionary *had = [NSUserDefaults.standardUserDefaults dictionaryForKey:rays_key];
+            if (!had.count) {   // the first launch: what the first levels were seen to need (a Duo's log, IPA 33)
+                static const uint64_t seen[] = {0xbc79e1b3191f1c0c, 0x315490c099edaa1f, 0x5499e3908e67c59a, 0xc05b7ef4ff170bcc, 0xcda16f9caf43d98f, 0xe97c2adc9234004a};
+                uint32_t b[3] = {0}; int raygen = -1; bool all = true;
+                for (int i = 0; i < 6; i++) {
+                    RnShaderInfo *si = rn_shader_info(seen[i]); int m = si ? (int)si->rt_index - 1 : -1; if (m < 0 || m >= 96) { all = false; break; }
+                    if (!i) raygen = m; else b[m >> 5] |= 1u << (m & 31);
+                }
+                if (all) had = @{ [NSString stringWithFormat:@"%d", raygen]: @[ @(b[0]), @(b[1]), @(b[2]) ] };
+            }
+            pthread_mutex_lock(&piece_mu);
+            for (NSString *r in had) {
+                NSArray *b = had[r]; int raygen = r.intValue; bool known = false;
+                for (uint32_t i = 0; i < nrt_piece; i++) known |= rt_pieces[i].raygen == (uint32_t)raygen + 1;
+                if (known || b.count != 3 || raygen < 0 || raygen >= rn_rt_modules() || nrt_piece == NPIECE) continue;
+                RtPiece *p = &rt_pieces[nrt_piece++]; *p = (RtPiece){.raygen = (uint32_t)raygen + 1};
+                piece_make(p, (uint32_t[3]){[b[0] unsignedIntValue], [b[1] unsignedIntValue], [b[2] unsignedIntValue]});
+            }
+            pthread_mutex_unlock(&piece_mu);
+        }
+        RN_LOG("rt: ray tracing shaders %s in %.1f s%s%s\n", ok ? "opened" : "missing", (rn_now() - t0) / 1e9, e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
+        if (ok) {   // what failed before gets another try
+            pthread_mutex_lock(&piece_mu);
+            for (uint32_t i = 0; i < nrt_piece; i++) {
+                RtPiece *p = &rt_pieces[i]; p->bad = 0; p->one = false; memset(p->no, 0, sizeof p->no);
+                if (!p->pso && !p->busy) piece_make(p, (uint32_t[3]){0, 0, 0});
+            }
+            pthread_mutex_unlock(&piece_mu);
+        }
+        kernel_state = ok ? 1 : -1;
+    } });
+}
+// Rays are off: the bottom levels the game keeps outside its pool (animated ones, which it goes on updating) go too, once
+// every top level has been built anew with its instances hidden, and a few frames later. A build finds the slot empty and
+// is a full one. False: not yet.
+static bool rays_sweep(void) {
+    static uint32_t since; bool all = true; uint32_t n = 0; int64_t was;
+    pthread_mutex_lock(&rt_mu);
+    for (uint32_t h = 0; h < NSLOT; h++) for (RtSlot *s = slot_map[h]; s; s = s->next) if (s->inst && s->built && !s->hid) all = false;
+    since = all ? since + 1 : 0;
+    if (since < 10) { pthread_mutex_unlock(&rt_mu); return false; }
+    since = 0; was = as_bytes;
+    for (uint32_t h = 0; h < NSLOT; h++) for (RtSlot *s = slot_map[h]; s; s = s->next) {
+        if (s->inst || !s->mtl) continue;
+        for (uint32_t i = 0; i < npend;) if (pend[i].slot == s) pend[i] = pend[--npend]; else i++;
+        if (s->listed) { s->listed = 0; nlisted--; }
+        as_bytes -= (int64_t)RN_OBJ(id<MTLAccelerationStructure>, s->mtl).size; rn_defer_retire(s->mtl); s->mtl = NULL;
+        if (s->prev) { rn_defer_retire(s->prev); s->prev = NULL; }
+        if (s->scratch) { scratch_bytes -= (int64_t)s->scratch_size; rn_defer_retire(s->scratch); s->scratch = NULL; s->scratch_size = 0; }
+        s->built = false; s->shape = 0; s->need = 0; s->nfull = s->since_full = 0; s->gen++; s->cstate = 0; n++;
+    }
+    pthread_mutex_unlock(&rt_mu);
+    RN_LOG("rt: rays off: %u structures the game kept let go (%.1f MB)\n", n, (was - as_bytes) / 1048576.0);
+    return true;
+}
+// at each present (rn_vk_indy.m): what r_accelerationStructurePoolFlush has to be
+int rn_rays_tick(int state, uint32_t left) {
+    static RaysSwitch r; static int force = -1, said = -9; static bool sweep;
+    if (force < 0) { const char *e = getenv("RT_RN_RAYS"); force = e && *e ? 1 + (*e == '1') : 0; }   // 1 off, 2 on, over the button
+    bool want = force ? force == 2 : ind_rays_on, was = r.live, wasf = r.flush;
+    if (want) rays_kernel(); else { int no = -1; atomic_compare_exchange_strong(&kernel_state, &no, 0); }   // (the next tap looks again)
+    int k = kernel_state; if (k == 2) k = 0;
+    int now = rays_tick(&r, want, k, state, left, want && k == 1 && atomic_exchange(&rt_skipped, false));
+    if (r.live != was) {
+        rt_none = !r.live; sweep = !r.live; rays_clear = r.live ? 0 : 16;
+        RN_LOG("rt: rays %s (%u MB left before iOS's limit)\n", r.live ? "on" : r.stopped ? "stopped: too little memory left" : "off", left);
+    } else if (rays_clear) rays_clear--;
+    if (sweep && rays_sweep()) sweep = false;
+    if (r.flush != wasf) RN_LOG("rt: the game's structures: %s (%u MB left)\n", r.flush ? "all let go" : r.live ? "asked for again" : "not built any more", left);
+    if (now == 1) {   // ("on" is for rays that are drawn, and light what they hit)
+        uint64_t drawn = rays_drawn; bool lately = drawn && (int64_t)(rn_now() - drawn) < 2000000000ll;
+        now = lately && rays_lit ? 1 : lately || rays_pending ? 3 : 4;
+    }
+    if (now != said) { said = now; ind_rays_state = now; }
+    return r.flush;
+}
+#endif
+// Rays just went off: what they last wrote would stay in the picture. The images the ray generation shader being skipped
+// writes are cleared instead, for some frames (there are ones for this frame and the last), as they are when a game starts
+// with rays off. Which shader it is stands in the shader binding table (vkGetRayTracingShaderGroupHandlesKHR's handle).
+static void rays_wipe(RnCmd *cmd, RnRtPipeline *rp, uint64_t raygen) {
+    uint64_t left = 0; const uint32_t *rec = rn_bda_peek(raygen, &left);
+    uint32_t g = rec && left >= 32 && rec[0] == RT_MAGIC ? rec[1] : UINT32_MAX;
+    RnShader *sh = g < rp->ngroup && rp->group[g].general < rp->nstage ? rp->shader[rp->group[g].general] : NULL;
+    RnShaderInfo *si = sh ? rn_shader_info(sh->hash) : NULL;
+    static _Atomic int said; if (!si) { if (said++ < 3) RN_LOG("rt: rays off: which shader wrote is not readable: its images stay as they are\n"); return; }
+    id<MTLTexture> t[16]; uint32_t n = 0; NSUInteger need = 0;
+    for (uint32_t f = 0; f < si->nfield && n < 16; f++) {
+        const RnField *fl = &si->field[f]; if (fl->kind != 'w' || fl->count != 1 || fl->set >= 8) continue;
+        RnSet *set = cmd->rt_sets[fl->set]; uint32_t at = set ? rn_slot_of(set->layout, fl->binding, 0, set->nslot) : UINT32_MAX;
+        RnImageView *v = at != UINT32_MAX && set->slot[at].type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? set->slot[at].obj : NULL;
+        if (!v || v->magic != RN_VIEW_MAGIC || !v->tex) continue;
+        id<MTLTexture> x = RN_OBJ(id<MTLTexture>, v->tex);
+        if (x.sampleCount > 1 || x.textureType == MTLTextureType1D || x.textureType == MTLTextureTypeTextureBuffer) continue;
+        uint32_t bw, bh, bytes; rn_block_of(x.pixelFormat, &bw, &bh, &bytes); if (bw != 1 || bh != 1 || !bytes) continue;
+        need = MAX(need, x.width * x.height * bytes * (x.textureType == MTLTextureType3D ? x.depth : 1)); t[n++] = x;
+    }
+    if (!n) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static void *zero; static NSUInteger zero_len;
+    pthread_mutex_lock(&mu);
+    if (need > zero_len) {
+        void *b = RN_RETAIN([dev() newBufferWithLength:need options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked]);   // (zeros)
+        if (!b) { pthread_mutex_unlock(&mu); return; }
+        if (zero) rn_defer_retire(zero);
+        zero = b; zero_len = need; rn_resident(zero, true); rn_resident_commit();
+    }
+    id<MTLBuffer> z = RN_OBJ(id<MTLBuffer>, zero);
+    if (rays_clear == 1) { rn_defer_retire(zero); zero = NULL; zero_len = 0; }   // (the last frame; z keeps it for this one)
+    pthread_mutex_unlock(&mu);
+    rn_enc_end(cmd);
+    id<MTLBlitCommandEncoder> b = (__bridge_transfer id<MTLBlitCommandEncoder>)rn_cb_encoder(cmd->mtl, RN_ENC_BLIT, nil, NULL);
+    rn_order_begin((__bridge void *)b, RN_ENC_BLIT);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t bw, bh, bytes; rn_block_of(t[i].pixelFormat, &bw, &bh, &bytes);
+        bool d3 = t[i].textureType == MTLTextureType3D, cube = t[i].textureType == MTLTextureTypeCube || t[i].textureType == MTLTextureTypeCubeArray;
+        NSUInteger row = t[i].width * bytes, slices = d3 ? 1 : t[i].arrayLength * (cube ? 6 : 1);
+        for (NSUInteger s = 0; s < slices; s++)
+            [b copyFromBuffer:z sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:d3 ? row * t[i].height : 0
+                   sourceSize:MTLSizeMake(t[i].width, t[i].height, d3 ? t[i].depth : 1) toTexture:t[i] destinationSlice:s destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    rn_order_end((__bridge void *)b, RN_ENC_BLIT);
+    [b endEncoding];
+    if (said++ < 12) RN_LOG("rt: rays off: %u images of %016llx cleared\n", n, (unsigned long long)sh->hash);
+}
+
 
 void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
     RnCmd *cmd = PTR(A0);
@@ -1103,6 +1439,7 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         static int said; if (said++ < 10) RN_LOG("rt: trace skipped: cmd %p pipeline %p, %ux%ux%u\n", (void *)cmd, (void *)rp, w, h, d);
         return;
     }
+    if (rt_none) { if (rays_clear) rays_wipe(cmd, rp, rg->deviceAddress); return; }
     // every acceleration structure in the bound sets has to hold a build: tracing an empty one hangs the GPU
     pthread_mutex_lock(&rt_mu);
     bool ready = true;
@@ -1115,8 +1452,14 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         }
     }
     pthread_mutex_unlock(&rt_mu);
-    id<MTLComputePipelineState> pso = rt_kernel();
     int nmod = rn_rt_modules();
+    RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
+#if TARGET_OS_IPHONE
+    int probe = -1; NSUInteger want = 0; id<MTLComputePipelineState> pso = ready ? rays_piece(rp, &ctx, &probe, &want) : nil;
+    if (probe >= 0) pso = rays_probe;
+#else
+    id<MTLComputePipelineState> pso = rt_kernel();
+#endif
     if (!ready || !pso || !nmod) {
         static int said; if (said++ < 5) RN_LOG("rt: trace skipped: %s\n", !ready ? "a bound acceleration structure holds no build yet" : "the ray tracing kernel is not ready");
         return;
@@ -1133,6 +1476,19 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         } else { rn_count_site(7); rn_enc_barrier(cmd->enc, RN_ENC_COMPUTE); rn_order_structures(cmd, 1u << RN_COMP); rn_enc_after_queue(cmd->enc); }
         cmd->comp_dirty = true;   // (the engine's next barrier is encoded: rn_cmd_barrier)
         id<MTLComputeCommandEncoder> e = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
+#if TARGET_OS_IPHONE
+        if (probe >= 0) {
+            static _Atomic int said; if (said++ < 40) RN_LOG("rt: shader table %d: raygen at %llx, %llu hit records, %llu miss, %ux%ux%u\n", probe, (unsigned long long)ctx.raygen,
+                (unsigned long long)(ht && ht->stride ? ht->size / ht->stride : 0), (unsigned long long)(ms && ms->stride ? ms->size / ms->stride : 0), w, h, d);
+            [e setComputePipelineState:pso];
+            rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);
+            rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, group_table(rp), 0, 2);
+            rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, probe_out, (NSUInteger)probe * PROBE_BYTES, 3);
+            rn_resident_commit();
+            [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            return;
+        }
+#endif
         // each of the pipeline's modules gets the bound sets in its own layout (a module shared by stages: once)
         uint8_t *cpu; uint64_t table = rn_ring_gpu((uint32_t)nmod * 64, &cpu);
         memset(cpu, 0, (size_t)nmod * 64);
@@ -1147,11 +1503,13 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         }
         free(done);
         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
-        RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
         [e setComputePipelineState:pso];
         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);
         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, group_table(rp), 0, 2);
+#if TARGET_OS_IPHONE
+        rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, probe_out, want, 3); rays_drawn = rn_now();
+#endif
         rn_resident_commit();
         NSUInteger tw = MIN(pso.threadExecutionWidth, 8), th = MAX(1, MIN(pso.maxTotalThreadsPerThreadgroup / tw, 8));
         [e dispatchThreads:MTLSizeMake(w, h, d) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];

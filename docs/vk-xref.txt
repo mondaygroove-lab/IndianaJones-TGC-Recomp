@@ -1,0 +1,212 @@
+140dc3785  77  vkGetDeviceProcAddr*77
+140dc8c50  23  vkGetImageMemoryRequirements*23
+140bbc9d0  18  vkDestroyImageView*17, vkDestroyQueryPool
+140bbe090  17  vkGetImageMemoryRequirements*17
+142066ad0  17  vkAllocateMemory*2, vkCmdPipelineBarrier*2, vkCreateImage, vkGetImageMemoryRequirements, vkBindImageMemory, vkCreateImageView, vkAllocateDescriptorSets, vkUpdateDescriptorSets, vkCreateBuffer, vkGetBufferMemoryRequirements, vkBindBufferMemory, vkMapMemory, vkFlushMappedMemoryRanges, vkUnmapMemory, vkCmdCopyBufferToImage
+140dc2e83  13  vkGetDeviceProcAddr*13
+142068050  13  vkDestroySemaphore*2, vkGetSwapchainImagesKHR*2, vkDeviceWaitIdle, vkDestroyRenderPass, vkDestroyPipeline, vkGetPhysicalDeviceSurfaceCapabilitiesKHR, vkCreateSwapchainKHR, vkDestroySwapchainKHR, vkCreateRenderPass, vkCreateImageView, vkCreateFramebuffer
+140dc1e76  12  vkGetDeviceProcAddr*12
+140dcc544  12  vkCreateWin32SurfaceKHR*2, vkGetPhysicalDeviceSurfaceSupportKHR*2, vkGetPhysicalDeviceSurfaceFormatsKHR*2, vkGetPhysicalDeviceSurfacePresentModesKHR*2, vkCreateSwapchainKHR*2, vkGetPhysicalDeviceFormatProperties2KHR, vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+140dd7f00  12  vkCreateImage*4, vkGetImageMemoryRequirements*4, vkDestroyImage*4
+140da07c8  11  vkDestroyShaderModule*11
+140dcce3c  11  vkCreateSwapchainKHR*5, vkGetSwapchainImagesKHR*4, vkCreateSemaphore, vkCreateImageView
+140cb1330  10  vkDestroySemaphore*4, vkDestroyImageView, vkWaitForFences, vkResetFences, vkDestroyFence, vkDestroyDescriptorPool, vkDestroyDevice
+140dc51ae  10  vkGetDeviceQueue*5, vkCreateSemaphore*2, vkEnumerateDeviceLayerProperties*2, vkCreateDevice
+142069090  10  vkWaitForFences*2, vkAcquireNextImageKHR, vkResetCommandPool, vkBeginCommandBuffer, vkCmdBeginRenderPass, vkCmdEndRenderPass, vkEndCommandBuffer, vkResetFences, vkQueueSubmit
+140b8cff0   9  vkCmdPipelineBarrier*6, vkCmdCopyAccelerationStructureKHR*2, vkCmdResetQueryPool
+140dd4b8d   9  vkAllocateCommandBuffers*2, vkCreateFence*2, vkCreateCommandPool, vkCreateBuffer, vkGetBufferMemoryRequirements, vkBindBufferMemory, vkMapMemory
+140dd9930   9  vkAllocateCommandBuffers*3, vkCreateSemaphore*3, vkCreateCommandPool*2, vkCreateFence
+140d45410   8  vkCreateBufferView*8
+140da4593   8  vkUpdateDescriptorSets*8
+140dc7f80   8  vkGetPhysicalDeviceFormatProperties*4, vkGetInstanceProcAddr, vkGetDeviceProcAddr, vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, vkCreateSemaphore
+140dd6cc0   8  vkCmdPipelineBarrier*2, vkCreateRenderPass, vkCreateImageView, vkCreateFramebuffer, vkCmdBeginRenderPass, vkCmdEndRenderPass, vkCmdClearColorImage
+14069c7d0   7  vkCreateRenderPass, vkCreatePipelineCache, vkResetCommandPool, vkBeginCommandBuffer, vkEndCommandBuffer, vkQueueSubmit, vkDeviceWaitIdle
+142068db6   7  vkDestroySemaphore*2, vkDeviceWaitIdle, vkDestroyPipeline, vkDestroyRenderPass, vkDestroySwapchainKHR, vkDestroySurfaceKHR
+140c34d60   6  vkCmdPipelineBarrier*2, vkCmdBindDescriptorSets, vkCmdBindPipeline, vkCmdDispatch, vkCmdCopyImageToBuffer
+140d9e3a0   6  vkCreateSemaphore*2, vkCreateCommandPool, vkAllocateCommandBuffers, vkCreateFence, vkBeginCommandBuffer
+142066180   6  vkDestroyBuffer, vkFreeMemory, vkCreateBuffer, vkGetBufferMemoryRequirements, vkAllocateMemory, vkBindBufferMemory
+142066340   6  vkCmdPushConstants*2, vkCmdBindPipeline, vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCmdSetViewport
+140c1b1b8   5  vkCmdFillBuffer*5
+140d92df0   5  vkBeginCommandBuffer*3, vkWaitForFences, vkResetFences
+140da8e5c   5  vkEndCommandBuffer, vkResetFences, vkQueueSubmit, vkWaitForFences, vkBeginCommandBuffer
+140dae3e8   5  vkCmdEndRenderPass, vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdDispatchIndirect, vkCmdDispatch
+140db3eb5   5  vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCmdDrawIndexed
+140db4657   5  vkCmdBindDescriptorSets, vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCmdDrawIndexedIndirectCountKHR, vkCmdDrawIndexedIndirect
+140db4a26   5  vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCmdDrawIndexedIndirect
+140dbe666   5  vkGetInstanceProcAddr*2, vkEnumerateInstanceLayerProperties*2, vkCreateInstance
+140dc4bfe   5  vkGetPhysicalDeviceMemoryProperties*2, vkGetPhysicalDeviceQueueFamilyProperties*2, vkGetPhysicalDeviceProperties
+140dce140   5  vkGetAccelerationStructureBuildSizesKHR, vkCreateAccelerationStructureKHR, vkGetAccelerationStructureDeviceAddressKHR, vkCmdBuildAccelerationStructuresKHR, vkCmdPipelineBarrier
+140dd6690   5  vkWaitForFences, vkGetFenceStatus, vkDestroyRenderPass, vkDestroyFramebuffer, vkDestroyImageView
+140dd9075   5  vkBindImageMemory*3, vkDestroyImage*2
+14206654b   5  vkMapMemory*2, vkUnmapMemory*2, vkFlushMappedMemoryRanges
+142067d88   5  vkCreateSemaphore*2, vkCreateCommandPool, vkAllocateCommandBuffers, vkCreateFence
+140d9bee0   4  vkCmdBuildAccelerationStructuresKHR, vkCmdPipelineBarrier, vkCmdCopyAccelerationStructureKHR, vkCmdWriteAccelerationStructuresPropertiesKHR
+140d9e8c0   4  vkCreateBuffer, vkGetBufferMemoryRequirements, vkBindBufferMemory, vkGetBufferDeviceAddress
+140da7a56   4  vkDestroyPipeline, vkDestroyPipelineLayout, vkDestroyFramebuffer, vkDestroyRenderPass
+140da7ffe   4  vkDestroyBuffer, vkDestroyBufferView, vkDestroyImage, vkDestroyImageView
+140da89c0   4  vkCmdResetQueryPool*2, vkCmdEndRenderPass, vkEndCommandBuffer
+140dacba0   4  vkDeferredOperationJoinKHR*2, vkGetDeferredOperationResultKHR*2
+140dacd4f   4  vkCreatePipelineLayout, vkCreateDeferredOperationKHR, vkCreateRayTracingPipelinesKHR, vkGetDeferredOperationMaxConcurrencyKHR
+140dadff0   4  vkCmdSetViewport, vkCmdSetScissor, vkCmdSetDepthBias, vkCmdSetLineWidth
+140db4262   4  vkCmdBindDescriptorSets, vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCmdDrawIndexed
+140dbb900   4  vkCmdPipelineBarrier*2, vkBeginCommandBuffer, vkEndCommandBuffer
+140dbd4f0   4  vkCreateDescriptorSetLayout, vkCreateDescriptorPool, vkAllocateDescriptorSets, vkUpdateDescriptorSets
+140dcbee0   4  vkCmdPipelineBarrier*2, vkCmdEndRenderPass, vkCmdCopyImageToBuffer
+140dcdac0   4  vkQueuePresentKHR*2, vkWaitForPresentKHR, vkQueueSubmit
+140dcdeba   4  vkDestroySwapchainKHR*2, vkDestroySemaphore, vkDestroyImageView
+140dd6910   4  vkCmdCopyBufferToImage, vkCmdPipelineBarrier, vkCmdCopyBuffer, vkCmdCopyImageToBuffer
+142068810   4  vkDestroyFence, vkFreeCommandBuffers, vkDestroyCommandPool, vkDestroyImageView
+1420688a0   4  vkDestroyBuffer*2, vkFreeMemory*2
+142068af6   4  vkGetPhysicalDeviceSurfaceFormatsKHR*2, vkGetPhysicalDeviceSurfacePresentModesKHR*2
+140b87645   3  vkGetDeviceQueue*3
+140bc5c40   3  vkDestroyImageView*3
+140ce1a30   3  vkCreateBufferView*3
+140d93150   3  vkCmdCopyBuffer*2, vkCmdCopyBufferToImage
+140da91e0   3  vkQueueSubmit*2, vkResetFences
+140dae1a2   3  vkCmdSetStencilReference, vkCmdSetCullModeEXT, vkCmdSetFrontFaceEXT
+140db7520   3  vkGetImageMemoryRequirements*2, vkBindImageMemory
+140dcd846   3  vkAcquireNextImageKHR*2, vkAcquireFullScreenExclusiveModeEXT
+140dcff61   3  vkCmdFillBuffer, vkCmdBuildAccelerationStructuresKHR, vkCmdPipelineBarrier
+140dd7ba0   3  vkCreateImage, vkGetImageMemoryRequirements, vkDestroyImage
+140dd7cc0   3  vkCreateImage, vkGetImageMemoryRequirements, vkDestroyImage
+140dd7e2b   3  vkCreateImage, vkGetImageMemoryRequirements, vkDestroyImage
+140dd94a0   3  vkBindImageMemory*3
+140dd9d70   3  vkEndCommandBuffer*2, vkQueueSubmit
+142066868   3  vkCmdSetScissor, vkCmdBindDescriptorSets, vkCmdDrawIndexed
+1420671d4   3  vkCreateSampler, vkCreateDescriptorSetLayout, vkCreatePipelineLayout
+1420673d0   3  vkCreateShaderModule*2, vkCreateGraphicsPipelines
+1420678c0   3  vkCreateSampler, vkCreateDescriptorSetLayout, vkCreatePipelineLayout
+140881d00   2  vkWaitForFences, vkCmdPipelineBarrier
+140b8bd80   2  vkCreateAccelerationStructureKHR, vkGetAccelerationStructureDeviceAddressKHR
+140cc5940   2  vkCmdResetQueryPool, vkCmdWriteTimestamp
+140d4a0e4   2  vkCmdCopyBuffer*2
+140d4a570   2  vkCmdPipelineBarrier*2
+140d75270   2  vkDestroyImageView, vkDestroyImage
+140d9d5b0   2  vkCreateAccelerationStructureKHR, vkGetAccelerationStructureDeviceAddressKHR
+140da00f0   2  vkDestroyShaderModule, vkCreateShaderModule
+140da3610   2  vkCreateDescriptorPool, vkAllocateDescriptorSets
+140da71df   2  vkCmdEndRenderPass, vkCmdPipelineBarrier
+140da75b9   2  vkCmdEndRenderPass, vkCmdPipelineBarrier
+140da77f0   2  vkCmdEndRenderPass, vkCmdCopyBuffer
+140da8460   2  vkBeginCommandBuffer, vkCmdResetQueryPool
+140da8d90   2  vkDeviceWaitIdle*2
+140dab00d   2  vkCmdEndRenderPass, vkCmdPipelineBarrier
+140dab37f   2  vkGetQueryPoolResults*2
+140dae16d   2  vkCmdSetStencilCompareMask, vkCmdSetStencilWriteMask
+140db1420   2  vkCmdEndRenderPass, vkBeginCommandBuffer
+140db181c   2  vkCmdEndRenderPass, vkCmdBindPipeline
+140db1984   2  vkCmdBindDescriptorSets, vkCmdTraceRaysKHR
+140db824f   2  vkCreateImageView*2
+140dbaa50   2  vkGetImageMemoryRequirements, vkDestroyImage
+140dbb6fc   2  vkAllocateCommandBuffers*2
+140dbc310   2  vkCreateImageView*2
+140dbc6aa   2  vkCreateImageView*2
+140dbcd70   2  vkCreateImageView*2
+140dbde50   2  vkCreateFence, vkCreateSemaphore
+140dbdfb0   2  vkEnumerateInstanceExtensionProperties*2
+140dbf6b0   2  vkEnumerateDeviceExtensionProperties*2
+140dcdffb   2  vkDestroySurfaceKHR*2
+140dcf440   2  vkGetAccelerationStructureBuildSizesKHR, vkCreateAccelerationStructureKHR
+140dd0e23   2  vkMapMemory*2
+140dd3f70   2  vkUnmapMemory, vkFreeMemory
+140dd5ae7   2  vkQueueBindSparse, vkQueueSubmit
+140dd5e70   2  vkQueueBindSparse, vkQueueSubmit
+140dd6870   2  vkResetFences, vkBeginCommandBuffer
+140dd6bc2   2  vkCmdPipelineBarrier, vkEndCommandBuffer
+140dd9fa0   2  vkCmdPipelineBarrier, vkCmdCopyImage
+142067af0   2  vkDestroyBuffer, vkFreeMemory
+14069bb50   1  vkCreateWin32SurfaceKHR
+14083e3d0   1  vkUpdateDescriptorSets
+14083e730   1  vkUpdateDescriptorSets
+14083f690   1  vkUpdateDescriptorSets
+140842a40   1  vkUpdateDescriptorSets
+140b857b0   1  vkGetDeviceProcAddr
+140b8a5a0   1  vkDestroyQueryPool
+140b8a750   1  vkCreateMicromapEXT
+140b8a920   1  vkDestroyMicromapEXT
+140b8acb0   1  vkDestroyAccelerationStructureKHR
+140b8f995   1  vkGetAccelerationStructureDeviceAddressKHR
+140b8fc65   1  vkCreateAccelerationStructureKHR
+140bb960d   1  vkAllocateDescriptorSets
+140bba6f3   1  vkResetDescriptorPool
+140bbbb80   1  vkCreateQueryPool
+140bd6dd0   1  vkCreateDescriptorSetLayout
+140bd6f08   1  vkAllocateDescriptorSets
+140be4cc1   1  vkDestroyImageView
+140c09b90   1  vkGetMicromapBuildSizesEXT
+140c09c3a   1  vkCreateMicromapEXT
+140c5e280   1  vkUpdateDescriptorSets
+140c7cb60   1  vkCmdClearAttachments
+140c7e010   1  vkCmdCopyImage
+140cab840   1  vkCreateQueryPool
+140cbed55   1  vkCmdBlitImage
+140cc655d   1  vkCmdWriteTimestamp
+140d13933   1  vkDestroyAccelerationStructureKHR
+140d4a3e1   1  vkCmdCopyBuffer
+140d4a4ca   1  vkCmdCopyBuffer
+140d4b672   1  vkCmdCopyBuffer
+140d7e370   1  vkCreateImageView
+140d92ff3   1  vkGetFenceStatus
+140d9443b   1  vkEndCommandBuffer
+140d94537   1  vkQueueSubmit
+140d947ce   1  vkCmdCopyImage
+140d9483d   1  vkCmdCopyBuffer
+140d948b0   1  vkCmdPipelineBarrier
+140d9bd80   1  vkCreateQueryPool
+140d9be70   1  vkCreateAccelerationStructureKHR
+140d9c260   1  vkGetAccelerationStructureBuildSizesKHR
+140d9c676   1  vkCmdBuildMicromapsEXT
+140d9c7e9   1  vkCmdPipelineBarrier
+140d9c860   1  vkCreateAccelerationStructureKHR
+140d9f350   1  vkCreateBufferView
+140da1390   1  vkCreateDescriptorSetLayout
+140da23b0   1  vkFreeDescriptorSets
+140da24b0   1  vkUpdateDescriptorSets
+140da33b0   1  vkUpdateDescriptorSets
+140da3df2   1  vkAllocateDescriptorSets
+140da4207   1  vkCreateDescriptorPool
+140da4400   1  vkCreateQueryPool
+140da4d71   1  vkUpdateDescriptorSets
+140da5300   1  vkCreateRenderPass
+140da5560   1  vkCreateFramebuffer
+140da57b0   1  vkCmdEndRenderPass
+140da5a62   1  vkCmdBeginRenderPass
+140da78c0   1  vkCmdEndRenderPass
+140da794a   1  vkCmdCopyBuffer
+140da7a0b   1  vkCmdCopyBuffer
+140da829c   1  vkDestroyAccelerationStructureKHR
+140da8d4a   1  vkWaitForFences
+140dab44a   1  vkCmdCopyQueryPoolResults
+140dab50d   1  vkCmdCopyQueryPoolResults
+140dab778   1  vkCreatePipelineLayout
+140dabe10   1  vkCreateGraphicsPipelines
+140dac770   1  vkDestroyDeferredOperationKHR
+140dac887   1  vkGetRayTracingShaderGroupHandlesKHR
+140daddc0   1  vkCmdBindPipeline
+140dae780   1  vkCreateRenderPass
+140daeb30   1  vkCreateComputePipelines
+140db7f60   1  vkCreateImage
+140db9330   1  vkCreateImageView
+140db9520   1  vkCreateImageView
+140db9700   1  vkCreateImageView
+140dba9d0   1  vkGetImageMemoryRequirements
+140dbb670   1  vkCreateCommandPool
+140dbc230   1  vkDestroyImageView
+140dbd980   1  vkCreateDescriptorPool
+140dc0e84   1  vkGetPhysicalDeviceProperties2
+140dc1150   1  vkGetPhysicalDeviceFeatures2
+140dc48d0   1  vkEnumeratePhysicalDevices
+140dc49c8   1  vkEnumeratePhysicalDevices
+140dcc450   1  vkQueueSubmit
+140dcef61   1  vkCreateSampler
+140dd0550   1  vkAllocateMemory
+140dd2160   1  vkUnmapMemory
+140dd4ab0   1  vkCreateCommandPool
+140dd7758   1  vkGetPhysicalDeviceMemoryProperties2
+140dd9810   1  vkCreateCommandPool
+140dda200   1  vkCmdPipelineBarrier
+140dda430   1  vkCmdPipelineBarrier
+142066100   1  vkGetPhysicalDeviceMemoryProperties
+142066a5c   1  vkCmdSetScissor
+1420689c0   1  vkGetPhysicalDeviceSurfaceSupportKHR
+1420694b0   1  vkQueuePresentKHR

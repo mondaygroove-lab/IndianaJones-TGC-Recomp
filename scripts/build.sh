@@ -2,7 +2,7 @@
 #
 # Builds Indiana Jones and the Great Circle from YOUR copy of the game. Nothing from the game is stored in this repository.
 #
-# Usage: scripts/build.sh [path/to/The Great Circle]
+# Usage: scripts/build.sh "path/to/the GOG game folder"
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "error: $*" >&2; exit 1; }
@@ -10,15 +10,10 @@ step() { echo "==> [$1/5] $2"; }
 
 GAME_FILE="TheGreatCircle.exe"
 # SHA-256 of the release this project is written against; empty: any build is accepted
-GAME_SHA256="68ef9be325743e304062728f667fdc6b3fba42243f9065a9a6b48b1b23418311"
+GAME_SHA256="16eab3f4827d37ef93111173a831b0f668ef8bdffa4442c740f2574f23dcc120"
 
-find_game() {
-    local candidate="$HOME/Library/Application Support/Steam/steamapps/common/The Great Circle"
-    [[ -f "$candidate/$GAME_FILE" ]] && echo "$candidate"
-    return 0
-}
-GAME="${1:-$(find_game)}"
-[[ -n "$GAME" ]] || die "the game was not found. Pass the folder that contains $GAME_FILE"
+GAME="${1:-}"
+[[ -n "$GAME" ]] || die "pass the GOG game folder, the one that contains $GAME_FILE"
 
 step 1 "Checking requirements"
 for tool in clang make python3 git; do

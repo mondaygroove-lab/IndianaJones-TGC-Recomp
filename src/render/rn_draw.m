@@ -98,7 +98,7 @@ static bool spill_alloc(uint32_t size, uint8_t **cpu, id<MTLBuffer> __unsafe_unr
         if (!s) { pthread_mutex_unlock(&spill_mu); return false; }
         s->used = 0; s->state = 1; s->idle = 0; spill_cur = (int)(s - spills);
     }
-    *at = s->used; s->used += size; *buf = s->buf; *cpu = (uint8_t *)s->buf.contents + *at;
+    *at = s->used; s->used += size; *buf = s->buf; *cpu = ((uint8_t *)rn_contents(s->buf)) + *at;
     pthread_mutex_unlock(&spill_mu);
     return true;
 }
@@ -143,7 +143,7 @@ static uint64_t ring_alloc_shared(uint32_t size, uint8_t **cpu, id<MTLBuffer> __
         }
         if (__atomic_compare_exchange_n(&ring_head, &h, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { at = (n - size) % RING_SIZE; break; }
     }
-    *cpu = (uint8_t *)ring.contents + at;
+    *cpu = ((uint8_t *)rn_contents(ring)) + at;
     *buf = ring;
     return at;
 }
@@ -346,7 +346,7 @@ static void *big_set_locked(const RnShaderInfo *si, uint32_t s, RnSet *set, uint
         }
         e->version = set->version;
         uint64_t t0 = rn_now();
-        encode_set(RN_OBJ(id<MTLBuffer>, e->buf).contents, e->size, si, s, set);
+        encode_set(rn_contents(RN_OBJ(id<MTLBuffer>, e->buf)), e->size, si, s, set);
         rn_big_ns += rn_now() - t0; rn_big_n++; rn_big_bytes += e->size;
     }
     e->used = ++big_clock;
@@ -533,6 +533,7 @@ typedef struct Draw {
     bool ind_own;                         // ind is a copy of ours (indirect count draws): its records are checked already
     uint32_t ind_reps;                    // that many records in a row, one draw each (0: 1)
     void *icb; uint64_t icb_range;        // set: the records were encoded into this indirect command buffer; the range to run is at that address
+    void *icb2;                           // set: or into this one (its range 16 bytes on; one of the two ranges is empty)
     uint32_t npush;                       // push constant dwords at push
     uint32_t instances, first_instance;   // direct draws (0 instances: 1)
     uint8_t pflags;                       // prog+0x8d8: 0x20 / 0x40: the push values start with one / two GPU addresses
@@ -837,7 +838,7 @@ void rn_ind_guard(RnCmd *cmd) {
     if (cnt_stats) {
         static _Atomic uint64_t last; uint64_t now = rn_now(), was = last;
         if (now - was > 3000000000ull && atomic_compare_exchange_strong(&last, &was, now)) {
-            const uint32_t *c = cnt_stats.contents;
+            const uint32_t *c = rn_contents(cnt_stats);
             static uint32_t p0, p7;
             RN_LOG("indirect count draws: %u records let through (%u triangles) since the last line; so far %u refused, %u counts over their maximum; largest: count %u, %u indices, %u instances, first instance %u; %u calls live\n",
                    c[0] - p0, c[7] - p7, c[1], c[6], c[2], c[3], c[4], c[5], cnt_n);
@@ -847,7 +848,7 @@ void rn_ind_guard(RnCmd *cmd) {
         }
     }
     if (!ind_stats) return;
-    static _Atomic uint32_t told; const uint32_t *st = ind_stats.contents; uint32_t bad = st[0], was = told;
+    static _Atomic uint32_t told; const uint32_t *st = rn_contents(ind_stats); uint32_t bad = st[0], was = told;
     if (bad != was && atomic_compare_exchange_strong(&told, &was, bad)) {
         static _Atomic int lines;
         if (lines++ < 40) RN_LOG("indirect draw guard: %u records zeroed so far; the last (record %u): count %u instances %u first index %u base vertex %d first instance %u\n",
@@ -1064,6 +1065,7 @@ static void draw(const Draw *d) {
             id<MTL4RenderCommandEncoder> __unsafe_unretained e4 = (__bridge id<MTL4RenderCommandEncoder>)(__bridge void *)e;
             if (d->icb) {   // every record the GPU counted, in one call (icb_encode)
                 [e4 executeCommandsInBuffer:(__bridge id<MTLIndirectCommandBuffer>)d->icb indirectBuffer:d->icb_range];
+                if (d->icb2) [e4 executeCommandsInBuffer:(__bridge id<MTLIndirectCommandBuffer>)d->icb2 indirectBuffer:d->icb_range + 16];
                 cmd->rs.valid = false;   // (what the encoder's state is after it is not relied on)
             } else if (d->ind) {
                 uint64_t rec = RN_OBJ(id<MTLBuffer>, d->ind->mtl).gpuAddress + d->ind->offset + d->ind_off, ia = ibm.gpuAddress + start;
@@ -1133,12 +1135,27 @@ void rn_draw_indexed_multi(uint64_t ctx, uint64_t rec, uint64_t rbp, uint64_t rs
 // pass gets a Metal command buffer of its own and the kernels one committed just before it (rn_cmd_split,
 // rn_cmd_pre_enc in rn_frame.m). Only passes known to issue count draws are split (by their targets: icb_keys); the
 // first time a pass is seen issuing one, that call draws nothing. RT_RN_NO_ICB=1: the draws per slot above.
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE                // (four of 45 MB, made in the first two frames of a level, were part of what closed the game there)
+#define ICB_CMDS 32768u
+#define ICB_KEEP 3
+#else
 #define ICB_CMDS 65536u      // commands in one indirect command buffer (about 700 bytes each: 45 MB)
 #define ICB_KEEP 4           // frames before one is used again (longer than any frame is in flight)
+#endif
 // One indirect command buffer a frame, ICB_KEEP of them in turn. A call's commands are taken from it on the GPU, as
 // many as its count says (an atomic at ctr + 4 * slot, zeroed when the slot's turn comes): a slice of maxDrawCount
 // commands a call, as the CPU would have to take, is a quarter of a million commands a frame, nearly all unused.
-static struct { void *icb; uint64_t frame; } icbs[ICB_KEEP];
+// As a level starts, the count draws ask for far more than one of them holds: the shadow maps the game keeps are drawn
+// then, once, and the calls that found no commands left were missing from them until something made the game draw them
+// again (light and shadow that changed in steps as the player came near). So for the first frames of a level a frame has
+// a second one, and the GPU puts a call's records there when the first has no room left (a Duo's log: 48,658 asked for in
+// one frame). Let go after. (Before: up to 8, a call's by the records it could have, some 5 times what it had, and only
+// with 700 MB free, which a level does not leave as it starts: none was made and 1,689 calls were still lost.)
+#define ICB_MORE 2
+#define ICB_CTR(i, c) (64 + (i) * ICB_MORE + (c))   // (their counters' places in icb_stats)
+static struct { void *icb[ICB_MORE]; uint64_t frame; } icbs[ICB_KEEP];
+static struct { bool on; uint64_t since, busy, last; uint32_t most, lost; } icb_burst;
 // (icb_keys: the passes that issue count draws, below)
 static id<MTLBuffer> icb_stats;   // shared: [0] records run, [1] calls, [2] records refused, [3] counts over their maximum, [4] calls with no commands left; [8..]: the slots' counters
 static _Atomic uint64_t icb_slots;   // record slots the calls had room for
@@ -1148,25 +1165,29 @@ static id<MTLComputePipelineState> icb_pso(int which) {
     static id<MTLComputePipelineState> pso[3]; static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "struct Icb { command_buffer cb; };\n"
-            "struct P { uint max, prim, cap, id; };\n"
+            "struct Icb { command_buffer cb, more; };\n"
+            "struct P { uint max, prim, cap, id, more; };\n"
             "kernel void rn_icb_take(device const uint *cnt [[buffer(1)]], constant P &p [[buffer(2)]], device uint *range [[buffer(4)]],\n"
             "                        device atomic_uint *st [[buffer(6)]], device atomic_uint *ctr [[buffer(7)]], uint3 tid [[thread_position_in_grid]]) {\n"
             "  if (tid.x != 0u) return;\n"
             "  uint n = min(cnt[0], p.max);\n"
             "  uint base = atomic_fetch_add_explicit(ctr, n, memory_order_relaxed);\n"
+            "  uint at = 0u;\n"
+            "  if ((base > p.cap || n > p.cap - base) && p.more != 0u) { at = 4u; base = atomic_fetch_add_explicit(ctr + 1, n, memory_order_relaxed); }\n"
             "  if (base > p.cap || n > p.cap - base) { base = 0u; n = 0u; atomic_fetch_add_explicit(&st[4], 1u, memory_order_relaxed); }\n"
-            "  range[0] = base; range[1] = n;\n"
+            "  range[0] = range[1] = range[4] = range[5] = 0u; range[at] = base; range[at + 1u] = n;\n"
             "  atomic_fetch_add_explicit(&st[0], n, memory_order_relaxed); atomic_fetch_add_explicit(&st[1], 1u, memory_order_relaxed);\n"
             "  if (cnt[0] > p.max) atomic_fetch_add_explicit(&st[3], 1u, memory_order_relaxed);\n"
             "}\n"
             "#define K(NAME, T) kernel void NAME(device const uint *rec [[buffer(0)]], constant P &p [[buffer(2)]], device Icb &icb [[buffer(3)]], \\\n"
             "    device const uint *range [[buffer(4)]], device const T *idx [[buffer(5)]], device atomic_uint *st [[buffer(6)]], \\\n"
             "    uint3 tid [[thread_position_in_grid]]) { \\\n"
+            "  bool more = range[5] != 0u; if (more) range += 4; \\\n"
             "  if (tid.x >= range[1]) return; \\\n"
             "  device const uint *r = rec + tid.x * 5u; \\\n"
             "  uint count = r[0], inst = r[1], first = r[2], fi = r[4]; int base = int(r[3]); \\\n"
-            "  render_command c(icb.cb, range[0] + tid.x); \\\n"
+            "  command_buffer cb = icb.cb; if (more) cb = icb.more; \\\n"
+            "  render_command c(cb, range[0] + tid.x); \\\n"
             "  /* (not the first instance: Indy's MOTOR packs flags into its high bits, a draw ID below) */ \\\n"
             "  bool bad = count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28); \\\n"
             "  uint nbad = bad ? atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed) : 1u; \\\n"
@@ -1189,7 +1210,7 @@ static id<MTLComputePipelineState> icb_pso(int which) {
             pso[i] = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
             ok = ok && pso[i];
         }
-        if (ok) { icb_stats = [d newBufferWithLength:128 options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)icb_stats, true); rn_resident_commit(); }
+        if (ok) { icb_stats = [d newBufferWithLength:1024 options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)icb_stats, true); rn_resident_commit(); }
         else pso[0] = pso[1] = pso[2] = nil;
         RN_LOG("indirect count draws: indirect command buffers %s\n", ok ? "on" : e.localizedDescription.UTF8String);
     });
@@ -1219,33 +1240,68 @@ void rn_icb_flush(RnCmd *cmd) {
         [e dispatchThreadgroups:MTLSizeMake(j->groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
 }
-// this frame's indirect command buffer (NULL: none) and the address of its counter
-static void *icb_frame(uint64_t *ctr) {
+static void *icb_make(uint32_t i, uint32_t c) {
+    MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeDrawIndexed; d.inheritPipelineState = YES; d.inheritBuffers = YES;
+    if (@available(macOS 26.0, *)) {
+        d.inheritDepthStencilState = YES; d.inheritDepthBias = YES; d.inheritDepthClipMode = YES; d.inheritCullMode = YES;
+        d.inheritFrontFacingWinding = YES; d.inheritTriangleFillMode = YES;
+    }
+    d.maxVertexBufferBindCount = 0; d.maxFragmentBufferBindCount = 0;
+    id<MTLIndirectCommandBuffer> b = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newIndirectCommandBufferWithDescriptor:d maxCommandCount:ICB_CMDS options:MTLResourceStorageModePrivate];
+    if (!b) return NULL;
+    rn_resident((__bridge void *)b, true); ((uint32_t *)rn_contents(icb_stats))[ICB_CTR(i, c)] = 0;
+    if (!c) RN_LOG("indirect count draws: indirect command buffer %u of %u (%u commands, %.1f MB)\n", i + 1, ICB_KEEP, ICB_CMDS, b.allocatedSize / 1048576.0);
+    return RN_RETAIN(b);
+}
+static bool icb_room(void) {   // (for one more of 22 MB as a level starts)
+#if TARGET_OS_IPHONE
+    extern size_t os_proc_available_memory(void);
+    return os_proc_available_memory() > (size_t)200 << 20;
+#else
+    return true;
+#endif
+}
+// (ind_mu held) the frame that used set i last has run: what it asked for, and whether the start of a level is over
+static void icb_frame_ran(uint32_t i, uint64_t now) {
+    uint32_t *ctr = (uint32_t *)rn_contents(icb_stats), asked = ctr[ICB_CTR(i, 0)];   // (every call asks the first)
+    bool lost = asked > ICB_CMDS && (!icbs[i].icb[1] || ctr[ICB_CTR(i, 1)] > ICB_CMDS);
+    ctr[ICB_CTR(i, 0)] = ctr[ICB_CTR(i, 1)] = 0;
+    if (asked > ICB_CMDS / 2) icb_burst.busy = now;
+    if (asked > icb_burst.most) icb_burst.most = asked;
+    if (lost) icb_burst.lost++;
+    if (!icb_burst.on && (lost || now - icb_burst.last > 30)) { icb_burst.on = true; icb_burst.since = icb_burst.busy = now; }   // (a level starts: no count draws for a while)
+    else if (icb_burst.on && now - icb_burst.since > 120 && now - icb_burst.busy > 60) {
+        icb_burst.on = false;
+        RN_LOG("indirect count draws: the start of a level is over after %llu frames: at most %u records in one, %u frames without room for all\n",
+               (unsigned long long)(now - icb_burst.since), icb_burst.most, icb_burst.lost);
+        icb_burst.most = icb_burst.lost = 0;
+    }
+    icb_burst.last = now;
+    if (!icb_burst.on) for (uint32_t c = 1; c < ICB_MORE; c++) if (icbs[i].icb[c]) {
+        rn_resident(icbs[i].icb[c], false); CFRelease(icbs[i].icb[c]); icbs[i].icb[c] = NULL;
+    }
+}
+// the indirect command buffer for this frame's next call (NULL: none), the second one (NULL: only as a level starts) and the address of their counters
+static void *icb_frame(uint64_t *ctr, void **more) {
     uint64_t now = ind_frame; uint32_t i = (uint32_t)(now % ICB_KEEP);
     pthread_mutex_lock(&ind_mu);
-    if (!icbs[i].icb) {
-        MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
-        d.commandTypes = MTLIndirectCommandTypeDrawIndexed; d.inheritPipelineState = YES; d.inheritBuffers = YES;
-        if (@available(macOS 26.0, *)) {
-            d.inheritDepthStencilState = YES; d.inheritDepthBias = YES; d.inheritDepthClipMode = YES; d.inheritCullMode = YES;
-            d.inheritFrontFacingWinding = YES; d.inheritTriangleFillMode = YES;
-        }
-        d.maxVertexBufferBindCount = 0; d.maxFragmentBufferBindCount = 0;
-        id<MTLIndirectCommandBuffer> b = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newIndirectCommandBufferWithDescriptor:d maxCommandCount:ICB_CMDS options:MTLResourceStorageModePrivate];
-        if (b) { icbs[i].icb = RN_RETAIN(b); icbs[i].frame = UINT64_MAX; rn_resident((__bridge void *)b, true); RN_LOG("indirect count draws: indirect command buffer %u of %u (%u commands)\n", i + 1, ICB_KEEP, ICB_CMDS); }
-    }
-    void *got = icbs[i].icb;
-    if (got && icbs[i].frame != now) {   // its counter starts over: the frame that used it last has to have run
+    if (!icbs[i].icb[0]) { icbs[i].icb[0] = icb_make(i, 0); icbs[i].frame = UINT64_MAX; }
+    void *got = icbs[i].icb[0];
+    if (got && icbs[i].frame != now) {   // its counters start over: the frame that used it last has to have run
         // (frame k here is the k + 1st submitted; one more, for a command buffer recorded as that submit was made)
         extern bool rn_frame_wait(uint64_t, uint32_t);
         uint64_t k = icbs[i].frame;
         if (k != UINT64_MAX && !rn_frame_wait(MIN(k + 2, now), 1000)) {
             static int said; if (said++ < 20) RN_LOG("indirect count draws: indirect command buffer %u is still in use after a second\n", i + 1);
             got = NULL;
-        } else { icbs[i].frame = now; ((uint32_t *)icb_stats.contents)[8 + i] = 0; }
+        } else { if (!icb_burst.last && !icb_burst.on) { icb_burst.on = true; icb_burst.since = icb_burst.busy = now; }
+                 icb_frame_ran(i, now); icbs[i].frame = now;
+                 if (icb_burst.on && !icbs[i].icb[1] && icb_room()) icbs[i].icb[1] = icb_make(i, 1); }
     }
+    *more = got ? icbs[i].icb[1] : NULL;
     pthread_mutex_unlock(&ind_mu);
-    *ctr = icb_stats.gpuAddress + 4 * (8 + i);
+    *ctr = icb_stats.gpuAddress + 4 * ICB_CTR(i, 0);
     return got;
 }
 // The passes that issue count draws, known by their targets. The engine makes new targets whenever the resolution
@@ -1254,7 +1310,13 @@ static void *icb_frame(uint64_t *ctr) {
 // them, would draw nothing for a frame at every new size), and one split that way that issued none is not again.
 // Each list keeps its newest entries (a full one drops its oldest: targets are remade without end under DRS).
 typedef struct { uint64_t k[1024]; uint32_t n, next, cap; } KeySet;
-static KeySet icb_keys = {.cap = 1024}, icb_fkeys = {.cap = 256}, icb_not = {.cap = 1024};
+// The formats the game's passes with count draws have, the same in every log: known from the start, or the first pass of
+// each kind drew nothing, the first shadow maps of a level among them (the game keeps those).
+static KeySet icb_keys = {.cap = 1024}, icb_not = {.cap = 1024},
+    icb_fkeys = {.cap = 256, .n = 5, .k = {0x5fbd4a0f781f9e43, 0xf2a16fb8536dcbe2, 0x80e6f68ad88f9cbc, 0x8a2ea33a5bcb5b09, 0xcb9df3a1bb8aefbd}};
+// (a target is cleared, or drawn into without count draws, before the pass that has them: so not after one try)
+#define ICB_TRIES 24
+static struct { uint64_t k; uint32_t n; } icb_tried[256];
 static bool keyset_has(const KeySet *s, uint64_t k) { for (uint32_t i = 0; i < s->n; i++) if (s->k[i] == k) return true; return false; }
 static void keyset_add(KeySet *s, uint64_t k) {
     if (keyset_has(s, k)) return;
@@ -1284,7 +1346,12 @@ void rn_ind_pass_end(RnCmd *cmd) {
     if (!cmd->ind_trial) return;
     cmd->ind_trial = false;
     pthread_mutex_lock(&ind_mu);
-    if (cmd->ind_used) keyset_add(&icb_keys, cmd->ind_key); else keyset_add(&icb_not, cmd->ind_key);
+    if (cmd->ind_used) keyset_add(&icb_keys, cmd->ind_key);
+    else {
+        uint32_t h = (uint32_t)((cmd->ind_key * 0x9E3779B97F4A7C15ull) >> 56);   // (two targets on one place: the count starts over)
+        if (icb_tried[h].k != cmd->ind_key) { icb_tried[h].k = cmd->ind_key; icb_tried[h].n = 0; }
+        if (++icb_tried[h].n >= ICB_TRIES) keyset_add(&icb_not, cmd->ind_key);
+    }
     pthread_mutex_unlock(&ind_mu);
 }
 // One count call: its records (max of them at rec, the count at cnt) into an indirect command buffer, by a kernel
@@ -1376,7 +1443,7 @@ static void rec_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pi
             if (getenv("RT_RN_REC_SCAN")[0] == '2') { rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE); return; }   // (the barrier alone)
             uint64_t slot = scan_next++ % SCANS;
             scans[slot].pipe = pipe; scans[slot].buf = b; scans[slot].frame = ind_frame;
-            ((uint32_t *)scan_out.contents)[slot] = 0;
+            (((uint32_t *)rn_contents(scan_out)))[slot] = 0;
             uint32_t n = (uint32_t)(b->size / 20); uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
             rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
             [e setComputePipelineState:scan_pso];
@@ -1432,7 +1499,7 @@ static void in_snap(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pip
         char line[2048]; int at = 0; bool news = false;
         for (uint32_t k = 0; k < INS_SLOTS; k++) {
             if (!sz[k]) continue;
-            const uint32_t *w = ins[k].back.contents; uint64_t nw = sz[k] / 4, junk = 0, first_junk = UINT64_MAX;
+            const uint32_t *w = rn_contents(ins[k].back); uint64_t nw = sz[k] / 4, junk = 0, first_junk = UINT64_MAX;
             for (uint64_t i = 0; i < nw; i++) { uint32_t h = w[i] >> 16; if (h == 0xAAAA || h == 0xB6DB || h == 0xAAAB) { if (!junk++) first_junk = i; } }
             uint32_t nb = (uint32_t)((sz[k] + 4095) / 4096), changed = 0;
             for (uint32_t bi = 0; bi < nb; bi++) {
@@ -1491,7 +1558,7 @@ static void geo_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pi
             uint64_t slot = geo_next % GEO_SCANS;
             if (geo_next - geo_done >= GEO_SCANS) return;
             geo[slot].pipe = pipe; geo[slot].frame = ind_frame; geo[slot].round = geo_round; geo[slot].buf = bi;
-            ((uint32_t *)geo_out.contents)[slot] = 0;
+            (((uint32_t *)rn_contents(geo_out)))[slot] = 0;
             uint32_t n = (uint32_t)(RN_OBJ(id<MTLBuffer>, b->mtl).length / 4); uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
             rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
             [e setComputePipelineState:geo_pso];
@@ -1509,7 +1576,7 @@ static void geo_report(void) {
     while (geo_done < geo_next) {
         uint64_t slot = geo_done % GEO_SCANS;
         if (geo[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)geo_out.contents)[slot]; int bi = geo[slot].buf;
+        uint32_t v = (((const uint32_t *)rn_contents(geo_out)))[slot]; int bi = geo[slot].buf;
         if (geo[slot].round != last_round) { last_round = geo[slot].round; lastpipe[1] = lastpipe[2] = "(start of round)"; }
         if (v > last[bi] && said < 60) { said++;
             RN_LOG("geometry scan: buffer %d went from %u to %u 0xAAAA words (round %llu): between %s and %s\n", bi, last[bi], v, (unsigned long long)geo[slot].round,
@@ -1549,7 +1616,7 @@ static void word_watch_report(void) {
     while (ww_done < ww_next) {
         uint64_t slot = ww_done % WW_SLOTS;
         if (ww[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)ww_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(ww_out)))[slot];
         if ((!started || v != last) && said < 80) { said++;
             RN_LOG("word watch: t=%.1f frame %llu: 0x%08x -> 0x%08x between %s and %s\n", rn_now() / 1e9, (unsigned long long)ww[slot].frame, last, v, lastpipe, ww[slot].pipe ? ww[slot].pipe : "-"); }
         started = true; last = v; lastpipe = ww[slot].pipe ? ww[slot].pipe : "-"; ww_done++;
@@ -1581,7 +1648,7 @@ static void table_watch(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char 
     double t = now / 1e9;
     rn_cb_done(cmd->mtl, ^(double start, double end, NSError *error) {
         static int said; static bool have_prev;
-        const uint8_t *now_b = tw_back[cur].contents, *prev_b = tw_back[cur ^ 1].contents;
+        const uint8_t *now_b = rn_contents(tw_back[cur]), *prev_b = rn_contents(tw_back[cur ^ 1]);
         uint32_t bad = 0, newbad = 0;
         for (uint32_t i = 0; i < (256u << 10) / 80; i++) {
             uint32_t m7 = *(const uint32_t *)(now_b + 80ull * i + 28), p7 = *(const uint32_t *)(prev_b + 80ull * i + 28);
@@ -1631,7 +1698,7 @@ static void or_hunt(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pip
     uint64_t slot = oh_next % OH_SLOTS; oh_next++;
     oh[slot].pipe = pipe; oh[slot].frame = ind_frame; oh[slot].t = rn_now() / 1e9;
     pthread_mutex_unlock(&oh_mu);
-    ((uint32_t *)oh_out.contents)[slot] = 0;
+    (((uint32_t *)rn_contents(oh_out)))[slot] = 0;
     uint32_t n = (256u << 10) / 4; uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
     rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
     [e setComputePipelineState:oh_pso];
@@ -1647,7 +1714,7 @@ static void or_hunt_report(void) {
     while (oh_done < oh_next) {
         uint64_t slot = oh_done % OH_SLOTS;
         if (oh[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)oh_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(oh_out)))[slot];
         if (v != last && said < 400) { said++;
             RN_LOG("or hunt: t=%.2f mesh table checksum %08x -> %08x between %s (frame %llu) and %s (frame %llu)\n", oh[slot].t, last, v, lastpipe, (unsigned long long)lastframe,
                    oh[slot].pipe ? oh[slot].pipe : "-", (unsigned long long)oh[slot].frame); }
@@ -1662,7 +1729,7 @@ static void rec_scan_report(void) {
     for (; done < upto && said < 30; done++) {
         uint64_t slot = done % SCANS;
         if (scans[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)scan_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(scan_out)))[slot];
         int bi = 0; while (bi < 16 && bufs[bi] && bufs[bi] != scans[slot].buf) bi++;
         if (bi == 16) continue;
         if (!bufs[bi]) { bufs[bi] = scans[slot].buf; last[bi] = v; lastpipe[bi] = scans[slot].pipe; continue; }
@@ -1686,7 +1753,7 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
     if (!p || !ib || !ib->mtl || !icb_pso(0)) return false;
     uint64_t ioff = d->ib ? d->ib_off : d->indirect ? 0 : (uint64_t)(int64_t)(int32_t)rd32(d->args + 0x6c);
     uint64_t ctr;
-    void *icb = icb_frame(&ctr);
+    void *more = NULL, *icb = icb_frame(&ctr, &more);
     id<MTL4ComputeCommandEncoder> __unsafe_unretained e = (__bridge id<MTL4ComputeCommandEncoder>)rn_cmd_pre_enc(cmd);
     if (!icb || !e) return false;
     rn_resident_commit();   // (an indirect command buffer made just now)
@@ -1694,11 +1761,11 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
     uint32_t call = call_next++;
     { __typeof__(calls[0]) *k = &calls[call % CALLS]; k->pipe = p->name; k->args = call_args; k->cnt = call_cnt; k->aoff = call_aoff; k->coff = call_coff;
       k->frame = ind_frame; k->max = max; k->sparse = call_args && call_args->sparse; }
-    uint32_t prm[4] = {max, (uint32_t)p->prim, ICB_CMDS, call};
-    uint64_t pa = rn_ring_gpu(16, &cpu); memcpy(cpu, prm, sizeof prm);
-    MTLResourceID rid = ((__bridge id<MTLIndirectCommandBuffer>)icb).gpuResourceID;
-    uint64_t ia = rn_ring_gpu(16, &cpu); memcpy(cpu, &rid, sizeof rid);
-    uint64_t ra = rn_ring_gpu(16, &cpu); memset(cpu, 0, 16);   // (nothing runs if the kernels never do)
+    uint32_t prm[8] = {max, (uint32_t)p->prim, ICB_CMDS, call, more != NULL};
+    uint64_t pa = rn_ring_gpu(sizeof prm, &cpu); memcpy(cpu, prm, sizeof prm);
+    MTLResourceID rid[2] = {((__bridge id<MTLIndirectCommandBuffer>)icb).gpuResourceID, ((__bridge id<MTLIndirectCommandBuffer>)(more ? more : icb)).gpuResourceID};
+    uint64_t ia = rn_ring_gpu(16, &cpu); memcpy(cpu, rid, sizeof rid);
+    uint64_t ra = rn_ring_gpu(32, &cpu); memset(cpu, 0, 32);   // (nothing runs if the kernels never do)
     rn_bind_address((__bridge void *)e, cmd->pre_at, RN_COMP, rec, 0);
     rn_bind_address((__bridge void *)e, cmd->pre_at, RN_COMP, cnt, 1);
     rn_bind_address((__bridge void *)e, cmd->pre_at, RN_COMP, pa, 2);
@@ -1726,11 +1793,11 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
         j->index = RN_OBJ(id<MTLBuffer>, ib->mtl).gpuAddress + ib->offset + ioff;
         j->groups = (max + 63) / 64; j->index32 = d->index32;
     }
-    d->icb = icb; d->icb_range = ra;
+    d->icb = icb; d->icb2 = more; d->icb_range = ra;
     icb_slots += max;
     static _Atomic uint64_t last; uint64_t now = rn_now(), was = last;
     if (now - was > 3000000000ull && atomic_compare_exchange_strong(&last, &was, now)) {
-        const uint32_t *c = icb_stats.contents;
+        const uint32_t *c = rn_contents(icb_stats);
         static uint32_t p0, p1; static uint64_t ps, pf;
         uint64_t sl = icb_slots, fr = ind_frame, frames = fr > pf ? fr - pf : 1;
         RN_LOG("indirect count draws: t=%.1f a frame: %u calls, %u records run of %llu slots; so far %u records refused, %u counts over their maximum, %u calls with no commands left\n",
@@ -1892,7 +1959,7 @@ static void list_check(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *
     if (ind && ind->mtl) [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, ind->mtl) sourceOffset:ind->offset + ind_off toBuffer:lc_out destinationOffset:i * LC_SIZE + 0x140 size:12];
 }
 static void list_check_line(uint64_t j) {
-    uint64_t i = j % LC_SLOTS; const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+    uint64_t i = j % LC_SLOTS; const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(lc_out)) + i * LC_SIZE);
     char s[1400]; int k = 0;
     for (int g = 0; g < 4; g++) { k += snprintf(s + k, sizeof s - k, " |"); for (int q = 0; q < 10; q++) k += snprintf(s + k, sizeof s - k, " %u+%u", w[g * 10 + q], w[40 + g * 10 + q]); }
     RN_LOG("list check: #%llu frame %llu cmd %p %.9s push %llx %x groups %u %u %u%s:%s\n", (unsigned long long)j, (unsigned long long)lc[i].frame, lc[i].cmd, lc[i].pipe, (unsigned long long)lc[i].push, lc[i].push2,
@@ -1903,7 +1970,7 @@ static void list_check_report(void) {
     pthread_mutex_lock(&lc_mu);
     while (lc_done < lc_next) {
         uint64_t i = lc_done % LC_SLOTS; if (lc[i].frame + 4 > ind_frame) break;
-        const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+        const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(lc_out)) + i * LC_SIZE);
         bool bad = false;
         for (int q = 0; q < 40; q++) { if (w[q] + (uint64_t)w[40 + q] > 196608) bad = true; if (q % 10 < 9 && w[q] + (uint64_t)w[40 + q] > w[q + 1] && w[40 + q]) bad = true; }
         if (lc_done > 6000 && shown < 24) { shown++; list_check_line(lc_done); }   // (what a good frame looks like)
@@ -2063,7 +2130,7 @@ static void target_census(RnCmd *cmd, RnVkState *vk, const char *kind, uint32_t 
         if (m.storageMode != MTLStorageModeShared) { RN_LOG("  vb%d: not shared\n", b); continue; }
         uint64_t o = vb->offset + vk->vb_offset[b];
         if (o + 96 > m.length) continue;
-        char line[1024]; const uint32_t *w = (const uint32_t *)((const uint8_t *)m.contents + o); int at = 0;
+        char line[1024]; const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(m)) + o); int at = 0;
         for (int i = 0; i < 24; i++) at += snprintf(line + at, sizeof line - at, "%s%08x", i % 8 ? " " : " | ", w[i]);
         RN_LOG("  vb%d at +%llu:%s\n", b, (unsigned long long)vk->vb_offset[b], line);
     }

@@ -11,7 +11,11 @@
 //                them to the GPU, so a command buffer is committed when it is closed; the submit call sites only
 //                fence the work committed so far (the engine's frame fence).
 #import <Metal/Metal.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#else
 #import <AppKit/AppKit.h>
+#endif
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -57,9 +61,10 @@ static _Atomic uint64_t n_open, n_close, n_submit, n_present, n_acquire;
 static void end_encoder(RnCmd *cmd) { rn_enc_end(cmd); }
 // the engine opens a command buffer (patched vkBeginCommandBuffer sites)
 // a Metal command buffer for cmd: its first handler says what a GPU error was and moves the GPU-busy clock
-static void *cmd_cb_new(RnCmd *cmd) {
+static void *cmd_cb_new(RnCmd *cmd, bool main) {   // main: what cmd records goes into it (not the kernels before a pass)
     void *cb = rn_cb_new();
     RnGpuSpan *span = cmd->span; span->refs++;
+    RnWho *who = calloc(1, sizeof *who); if (main) cmd->who = who;
     rn_cb_done(cb, ^(double s0, double e0, NSError *err) {   // first handler: runs before the timestamps' (rn_query.m)
         if (err) {   // a GPU fault or timeout: say what it was
             static _Atomic int said; if (said++ < 10) RN_LOG("GPU error: %s (%s %ld) %s\n", err.localizedDescription.UTF8String, err.domain.UTF8String, (long)err.code,
@@ -83,12 +88,14 @@ static void *cmd_cb_new(RnCmd *cmd) {
         span->start = busy; busy += add; span->end = busy; rn_gpu_busy_ns = busy;
         if (e0 > covered) covered = e0;
         pthread_mutex_unlock(&mu);
+        rn_who_add(who, add / 1e9); free(who);
     });
     return cb;
 }
 // cmd records no more into cb: its last handler (after the timestamps') lets go of the span
 static void cmd_cb_leave(RnCmd *cmd, void *cb) {
-    RnGpuSpan *span = cmd->span;
+    extern void rn_cb_end(void *cb); rn_cb_end(cb);   // (its allocator goes on to the next)
+    RnGpuSpan *span = cmd->span; if (cb == cmd->mtl) cmd->who = NULL;   // (it goes when the GPU is done)
     if (span && cb) rn_cb_done(cb, ^(double s0, double e0, NSError *err) { if (atomic_fetch_sub(&span->refs, 1) == 1) free(span); });
 }
 // the engine opens a command buffer (patched vkBeginCommandBuffer sites)
@@ -112,7 +119,7 @@ void rn_cmd_open(uint64_t token) {
     cmd->nbuild_reads = 0; cmd->nstage = 0; cmd->nsnap = 0;
     cmd->nicb_jobs = 0;   // (a pass left open when the command buffer was dropped: its kernels went with it)
     cmd->span = calloc(1, sizeof *cmd->span);
-    cmd->key = cmd->mtl = cmd_cb_new(cmd);
+    cmd->key = cmd->mtl = cmd_cb_new(cmd, true);
     COUNT(n_open);
 }
 // Metal 4, a render pass about to start on cmd: it gets a Metal command buffer of its own, and a place before it
@@ -123,7 +130,7 @@ bool rn_cmd_split(RnCmd *cmd) {
     cmd_cb_leave(cmd, cmd->mtl);
     cmd->segs[cmd->nsegs++] = cmd->mtl;
     cmd->pre_slot = cmd->nsegs; cmd->segs[cmd->nsegs++] = NULL;
-    cmd->mtl = cmd_cb_new(cmd);
+    cmd->mtl = cmd_cb_new(cmd, true);
     cmd->pre_ok = true;
     return true;
 }
@@ -133,7 +140,7 @@ bool rn_cmd_split(RnCmd *cmd) {
 void *rn_cmd_pre_enc(RnCmd *cmd) {
     if (!cmd->pre_ok) return NULL;
     if (!cmd->pre_enc) {
-        void *cb = cmd->segs[cmd->pre_slot] = cmd_cb_new(cmd);
+        void *cb = cmd->segs[cmd->pre_slot] = cmd_cb_new(cmd, false);
         cmd->pre_enc = rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, cmd->pre_at);
         if (!cmd->built && rn_beside_on()) rn_after_queue_beside(cmd->pre_enc, RN_ENC_COMPUTE);
         else rn_enc_after_queue(cmd->pre_enc);
@@ -477,18 +484,37 @@ float rn_hdr_max_nits = 1000, rn_hdr_min_nits = 0.001f;   // vkSetHdrMetadataEXT
 // The displays' EDR headroom, read on the main thread (AppKit's screen list isn't reliable on the render thread) and
 // cached; the render thread never waits for the main thread (it may be waiting on this one).
 static _Atomic double edr_potential;
+static CGFloat screens_edr(void) {   // (main thread)
+    CGFloat v = 1;
+#if TARGET_OS_IPHONE
+    v = MAX(v, UIScreen.mainScreen.potentialEDRHeadroom);
+#else
+    for (NSScreen *sc in NSScreen.screens) v = MAX(v, sc.maximumPotentialExtendedDynamicRangeColorComponentValue);
+#endif
+    return v;
+}
+static double screen_hz(void) {
+#if TARGET_OS_IPHONE
+    // (UIKit is the main thread's: 60 until it has answered)
+    static _Atomic double hz; static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_async(dispatch_get_main_queue(), ^{ hz = UIScreen.mainScreen.maximumFramesPerSecond; }); });
+    return hz ?: 60;
+#else
+    static double hz; if (!hz) hz = NSScreen.mainScreen.maximumFramesPerSecond ?: 60;
+    return hz;
+#endif
+}
 static void edr_refresh(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        CGFloat v = 1;
-        for (NSScreen *sc in NSScreen.screens) v = MAX(v, sc.maximumPotentialExtendedDynamicRangeColorComponentValue);
-        if (v != edr_potential) RN_LOG("display: EDR headroom %.1f (%lu screens)\n", v, (unsigned long)NSScreen.screens.count);
+        CGFloat v = screens_edr();
+        if (v != edr_potential) RN_LOG("display: EDR headroom %.1f\n", v);
         edr_potential = v;
     });
 }
 __attribute__((constructor)) static void edr_init(void) { edr_refresh(); }
 static bool display_edr(void) {
     if (getenv("RT_FORCE_HDR")) return true;
-    if (NSThread.isMainThread) { CGFloat v = 1; for (NSScreen *sc in NSScreen.screens) v = MAX(v, sc.maximumPotentialExtendedDynamicRangeColorComponentValue); edr_potential = v; }
+    if (NSThread.isMainThread) edr_potential = screens_edr();
     else edr_refresh();
     return edr_potential == 0 || edr_potential > 1.0;   // not read yet: trust the setting
 }
@@ -542,8 +568,8 @@ void rn_swap_recreate(CPU *c) {
         // back (up to a refresh or more), which showed as uneven frames; vsync only when the engine asks for it
         layer.maximumDrawableCount = 3;
         uint64_t pm = rd64(PRESENT_MODE_CVAR);
-        layer.displaySyncEnabled = pm ? rd32(pm + 8) != 0 : YES;
-        RN_LOG("swap chain: vsync %s (present mode %u)\n", layer.displaySyncEnabled ? "on" : "off", pm ? rd32(pm + 8) : 99);
+        LAYER_SET_VSYNC(layer, pm ? rd32(pm + 8) != 0 : YES);
+        RN_LOG("swap chain: vsync %s (present mode %u)\n", LAYER_VSYNC(layer) ? "on" : "off", pm ? rd32(pm + 8) : 99);
     }
     s->w = w; s->h = h;
     for (int i = 0; i < SWAP_IMAGES; i++) {
@@ -703,9 +729,9 @@ void rn_swap_present(CPU *c) {
                 if (!path[0]) snprintf(path, sizeof path, "%s/Library/Caches/IndianaJonesTGC-recomp/present", getenv("HOME") ? getenv("HOME") : "/tmp");
                 FILE *pf = fopen(path, "r"); int vs, nd; double ms;
                 if (pf) {
-                    if (fscanf(pf, "%d %d %lf", &vs, &nd, &ms) == 3 && (layer.displaySyncEnabled != (vs != 0) ||
+                    if (fscanf(pf, "%d %d %lf", &vs, &nd, &ms) == 3 && (LAYER_VSYNC(layer) != (vs != 0) ||
                         layer.maximumDrawableCount != (NSUInteger)nd || min_s != ms / 1000)) {
-                        layer.displaySyncEnabled = vs != 0; layer.maximumDrawableCount = nd >= 2 && nd <= 3 ? nd : 3; min_s = ms / 1000;
+                        LAYER_SET_VSYNC(layer, vs != 0); layer.maximumDrawableCount = nd >= 2 && nd <= 3 ? nd : 3; min_s = ms / 1000;
                         RN_LOG("present: vsync %d, %lu drawables, min %.1f ms\n", vs, (unsigned long)layer.maximumDrawableCount, ms);
                     }
                     fclose(pf);
@@ -739,7 +765,7 @@ void rn_swap_present(CPU *c) {
                     sum += dr.presentedTime - submitted;
                     // pacing: how long each frame stayed on screen, in display refreshes (1/2/3+)
                     static double prev, t0; static uint32_t held[4];
-                    static double hz; if (!hz) hz = NSScreen.mainScreen.maximumFramesPerSecond ?: 60;
+                    double hz = screen_hz();
                     if (prev) { int r = (int)((dr.presentedTime - prev) * hz + 0.5); held[r < 1 ? 1 : r > 3 ? 3 : r]++; }
                     prev = dr.presentedTime;
                     if (++n % 600 == 0) {

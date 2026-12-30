@@ -1,0 +1,70 @@
+# xcodegen project: `cd ios/app && xcodegen generate`, then open TheGreatCircle.xcodeproj (ios/BUILDING.md).
+# Set your own team and bundle ID below (or in Xcode > Signing & Capabilities); don't commit them.
+name: TheGreatCircle
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""                 # your Apple team ID
+    CODE_SIGN_STYLE: Automatic
+targets:
+  TheGreatCircle:
+    type: application
+    platform: iOS
+    sources:
+      # the iOS side (UIKit window system, boot, the GPU pause gate)
+      - path: ../runtime
+        includes: [cocoa_ios.m, boot_ios.m, gpu_ios.c, devnotify_ios.c, memcaps_ios.c, battery_ios.m]
+      # the framework runtime, unmodified (rt.c, kernel32.c, steam.c, xaudio2.c and display.c: patched or generated copies in
+      # ios/build, made by ios/Makefile). Left out: cocoa.m (cocoa_ios.m), opengl.m and vulkan.c (the native Metal renderer needs
+      # neither), hidmouse.m (IOKit, macOS-only), boot.c (boot_ios.m).
+      - path: ../../framework/runtime
+        includes: [teb.c, files.c, window.c, bcrypt.c, pdh.c, system.c, dinput.c, sockets.c, wasapi.c,
+                   fiber.c, user32.c, native.c, spvfix.c, setjmp.c, xreverb.c, ucrt.c, ucrt_stdio.c, vcruntime.c, msvcp.c,
+                   cxxeh.c, schannel.c, iocp.c, rawinput.c, apiset.c, crypt32.c, winhttp.m, gpucapture.m]
+      - path: ../build/rt.c
+      - path: ../build/steam.c
+      - path: ../build/kernel32.c
+      - path: ../build/handles.c
+      - path: ../build/xaudio2.c
+      - path: ../build/input.c
+      - path: ../build/gamepad.m
+      - path: ../build/display_ios.c
+      - path: ../../src
+        includes: [game.c, galaxy.c]
+      # the exe the build translated (rt_game.image); never commit or share it
+      - path: ../build/TheGreatCircle.exe
+        buildPhase: resources
+      # the game's shaders converted for iOS (make -f ios/Makefile shaders); absent in the capture build. Never commit or share them.
+      - path: ../build/shaders
+        type: folder
+        buildPhase: resources
+        optional: true
+      # game artwork is not committed; put your own AppIcon.appiconset in ios/app/Assets.xcassets if you like
+      - path: Assets.xcassets
+        optional: true
+      - path: Settings.bundle   # Settings app > Indiana Jones and the Great Circle
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.greatcircle   # change to your own (e.g. com.<yourname>.greatcircle)
+        PRODUCT_NAME: TheGreatCircle
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_PREVIEWS: NO
+        CODE_SIGN_ENTITLEMENTS: TheGreatCircle.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist
+        CLANG_ENABLE_OBJC_ARC: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GCC_OPTIMIZATION_LEVEL: "1"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        # Release's -dead_strip removes the I_* import functions that GetProcAddress finds with dlsym (DOOM port lesson)
+        DEAD_CODE_STRIPPING: NO
+        GCC_PREPROCESSOR_DEFINITIONS: "kAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/../../framework/runtime $(SRCROOT)/../../framework/third_party/vulkan/include $(SRCROOT)/../build"
+        OTHER_CFLAGS: "-include $(SRCROOT)/../runtime/ios_compat.h -include $(SRCROOT)/../build/edition.h -DRT_RELAX_FP"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../build"
+        # the renderer and the DLLs are force-loaded: their natives (N_*) and module tables are only found at run time
+        OTHER_LDFLAGS: "-lgame -Wl,-force_load,$(SRCROOT)/../build/librender.a -Wl,-force_load,$(SRCROOT)/../build/liboo2core_9_win64.a -Wl,-force_load,$(SRCROOT)/../build/libbink2w64.a -Wl,-force_load,$(SRCROOT)/../build/libpartywin.a -Wl,-export_dynamic -framework Metal -framework MetalFX -framework QuartzCore -framework CoreImage -framework ImageIO -framework IOSurface -framework AudioToolbox -framework CoreAudio -framework AVFAudio -framework GameController -framework CoreHaptics -framework CoreMotion -framework CoreGraphics -framework CoreFoundation -framework Security -framework UniformTypeIdentifiers"
